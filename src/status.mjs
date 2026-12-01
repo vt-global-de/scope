@@ -1,5 +1,6 @@
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { connect as tcpConnect } from "node:net";
 import { getDashboardPanels } from "./config.mjs";
 import { mapWithConcurrency } from "./check-runner.mjs";
 
@@ -104,6 +105,23 @@ export async function checkUrl(value, {
   }
 }
 
+export function checkTcp(hostname, port, { timeoutMs = 4000, connectImpl = tcpConnect, lookup } = {}) {
+  return new Promise((resolve) => {
+    const started = performance.now();
+    const socket = connectImpl({ host: hostname, port, ...(lookup ? { lookup } : {}) });
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve({ ...result, responseTimeMs: Math.round(performance.now() - started) });
+    };
+    socket.setTimeout(timeoutMs, () => finish({ status: "down", detail: "TCP-Zeitüberschreitung" }));
+    socket.once("connect", () => finish({ status: "up", detail: `TCP ${hostname}:${port}` }));
+    socket.once("error", (error) => finish({ status: "down", detail: String(error.message).slice(0, 180) }));
+  });
+}
+
 export function createStatusChecker(getConfig, options = {}) {
   const ttlMs = options.ttlMs ?? 60000;
   let cachedResults;
@@ -127,31 +145,45 @@ export function createStatusChecker(getConfig, options = {}) {
             catch { return item.url; }
           })(),
           health: item.health,
+          agent: item.health?.agent ?? item.agent,
           rejectUnauthorized: item.certificates?.["reject-unauthorized"] !== false
         }))
       )
     );
-    const signature = JSON.stringify(targets.map(({ url, rejectUnauthorized, health }) => ({ url, rejectUnauthorized, health })));
+    const signature = JSON.stringify(targets.map(({ url, rejectUnauthorized, health, agent }) => ({ url, rejectUnauthorized, health, agent })));
     const now = Date.now();
+    const effectiveTtlMs = targets.some((target) => target.agent) ? Math.min(ttlMs, 5000) : ttlMs;
 
-    if (cachedResults && signature === cachedSignature && now - cachedAt < ttlMs) {
+    if (cachedResults && signature === cachedSignature && now - cachedAt < effectiveTtlMs) {
       return cachedResults;
     }
     if (pendingCheck && signature === cachedSignature) return pendingCheck;
 
     cachedSignature = signature;
     const currentCheck = mapWithConcurrency(targets, options.concurrency ?? 8,
-      async ({ id, name, groupIndex, panelIndex, itemIndex, url, rejectUnauthorized, health }) => ({
-        id, name, groupIndex, panelIndex, itemIndex,
-        ...(await checkUrl(url, {
-          ...options,
-          timeoutMs: health?.["timeout-ms"] ?? options.timeoutMs,
-          rejectUnauthorized,
-          method: health?.method,
-          expectedStatuses: health?.["expected-status"],
-          followRedirects: health?.["follow-redirects"] === true
-        }))
-      }));
+      async ({ id, name, groupIndex, panelIndex, itemIndex, url, rejectUnauthorized, health, agent }) => {
+        let result;
+        if (agent && options.agentResult) {
+          result = await options.agentResult(agent, `service:${id}`, Math.max(180_000, ttlMs * 3));
+        } else if (health?.type === "tcp") {
+          let target;
+          try { target = url ? new URL(url) : null; } catch { target = null; }
+          result = await checkTcp(health.hostname ?? target?.hostname,
+            health.port ?? Number(target?.port || (target?.protocol === "https:" ? 443 : 80)), {
+              ...options, timeoutMs: health?.["timeout-ms"] ?? options.timeoutMs
+            });
+        } else {
+          result = await checkUrl(url, {
+            ...options,
+            timeoutMs: health?.["timeout-ms"] ?? options.timeoutMs,
+            rejectUnauthorized,
+            method: health?.method,
+            expectedStatuses: health?.["expected-status"],
+            followRedirects: health?.["follow-redirects"] === true
+          });
+        }
+        return { id, name, groupIndex, panelIndex, itemIndex, ...result };
+      });
     pendingCheck = currentCheck;
 
     try {

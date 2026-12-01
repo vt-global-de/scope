@@ -29,8 +29,31 @@ const notificationsNavLink = document.querySelector("#notifications-nav-link");
 const adminNavLink = document.querySelector("#admin-nav-link");
 const adminTabs = document.querySelector("#admin-tabs");
 const adminUsersPane = document.querySelector("#admin-users-pane");
+const adminAgentsPane = document.querySelector("#admin-agents-pane");
 const adminAuditPane = document.querySelector("#admin-audit-pane");
 const adminStatus = document.querySelector("#admin-status");
+const agentEnrollmentName = document.querySelector("#agent-enrollment-name");
+const agentEnrollmentExpiry = document.querySelector("#agent-enrollment-expiry");
+const agentEnrollmentCreate = document.querySelector("#agent-enrollment-create");
+const agentSecret = document.querySelector("#agent-secret");
+const agentSecretValue = document.querySelector("#agent-secret-value");
+const agentSecretCopy = document.querySelector("#agent-secret-copy");
+const adminAgentsList = document.querySelector("#admin-agents-list");
+const agentDetailsDialog = document.querySelector("#agent-details-dialog");
+const agentDetailsTitle = document.querySelector("#agent-details-title");
+const agentDetailsDescription = document.querySelector("#agent-details-description");
+const agentDetailsClose = document.querySelector("#agent-details-close");
+const agentDetailsFacts = document.querySelector("#agent-details-facts");
+const agentDetailsFilters = document.querySelector("#agent-details-filters");
+const agentDetailsSearch = document.querySelector("#agent-details-search");
+const agentDetailsContent = document.querySelector("#agent-details-content");
+const targetDetailsDialog = document.querySelector("#target-details-dialog");
+const targetDetailsKicker = document.querySelector("#target-details-kicker");
+const targetDetailsTitle = document.querySelector("#target-details-title");
+const targetDetailsDescription = document.querySelector("#target-details-description");
+const targetDetailsClose = document.querySelector("#target-details-close");
+const targetDetailsSummary = document.querySelector("#target-details-summary");
+const targetDetailsContent = document.querySelector("#target-details-content");
 const serviceInboxButton = document.querySelector("#service-inbox-button");
 const serviceInboxCount = document.querySelector("#service-inbox-count");
 const serviceInboxDialog = document.querySelector("#service-inbox-dialog");
@@ -178,6 +201,11 @@ let searchQuery = "";
 let favoriteOverrides = {};
 let panelLayoutOverrides = {};
 let account;
+let latestAgents = [];
+let selectedAgent;
+let agentDetailsFilter = "all";
+let agentDetailsQuery = "";
+let selectedTargetDetails;
 let personalPreferences = {};
 let preferenceSaveTimer;
 let preferenceSaveQueue = Promise.resolve();
@@ -205,7 +233,13 @@ const auditActionTranslationKeys = Object.freeze({
   "discovery.proposal.accepted": "auditActionDiscoveryAccepted",
   "discovery.proposal.rejected": "auditActionDiscoveryRejected",
   "discovery.proposal.ignored": "auditActionDiscoveryIgnored",
-  "discovery.proposal.pending": "auditActionDiscoveryReset"
+  "discovery.proposal.pending": "auditActionDiscoveryReset",
+  "agent.enrollment_created": "auditActionAgentEnrollmentCreated",
+  "agent.enrolled": "auditActionAgentEnrolled",
+  "agent.credential_rotation_requested": "auditActionAgentCredentialRotationRequested",
+  "agent.credential_rotated": "auditActionAgentCredentialRotated",
+  "agent.revoked": "auditActionAgentRevoked",
+  "agent.deleted": "auditActionAgentDeleted"
 });
 
 document.title = "Scope";
@@ -361,6 +395,8 @@ function rerenderLocalizedContent() {
   if (monitoringHosts.length || remoteConnections.length) renderMonitoring(parseRoute().group);
   if (latestNotificationChannels.length) renderNotifications(latestNotificationChannels);
   if (latestDiscoveryProposals.proposals.length || latestDiscoveryProposals.destinations.length) renderDiscoveryProposals(latestDiscoveryProposals);
+  if (selectedAgent) renderAgentDetails();
+  if (selectedTargetDetails) renderTargetDetails();
   renderOverview();
   renderSearchResults();
   if (!activeSession) setActiveModule(parseRoute().module);
@@ -1126,6 +1162,16 @@ function parseHttpUrl(value) {
   } catch { return null; }
 }
 
+function safeDisplayUrl(value) {
+  const url = parseHttpUrl(value);
+  if (!url) return value || "";
+  url.username = "";
+  url.password = "";
+  url.search = "";
+  url.hash = "";
+  return url.href;
+}
+
 function checkEnabled(value) {
   return value === true || (value && typeof value === "object" && value.enabled !== false);
 }
@@ -1184,52 +1230,222 @@ function createTagList(tags = []) {
   return list;
 }
 
-function createScopeBadge(target) {
-  const badge = document.createElement("span");
-  badge.className = "scope-badge";
-  const included = isInScope(target);
-  badge.classList.toggle("scope-badge-ignored", !included);
-  badge.textContent = included ? "◎" : "⊘";
-  badge.title = t(included ? "includedInScope" : "ignoredByScope");
-  badge.setAttribute("aria-label", badge.title);
-  return badge;
+function createTargetInfoButton(open, status = "pending") {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "target-info-button";
+  button.dataset.status = status;
+  button.title = t(status === "down" ? "openTargetDetailsProblem" : "openTargetDetails");
+  button.setAttribute("aria-label", button.title);
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.innerHTML = '<circle cx="12" cy="12" r="9"></circle><path d="M12 10.5v6"></path><path d="M12 7.5h.01"></path>';
+  button.append(svg);
+  button.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    open();
+  });
+  return button;
+}
+
+function createTargetState(status, detail, included = true) {
+  const state = document.createElement("span");
+  state.className = "target-summary-state";
+  state.dataset.status = included ? status ?? "pending" : "ignored";
+  state.title = included ? detail || t("statusChecking") : t("ignoredByScope");
+  state.setAttribute("aria-label", state.title);
+  const dot = document.createElement("i");
+  dot.className = "status-indicator";
+  dot.setAttribute("aria-hidden", "true");
+  state.append(dot);
+  return state;
+}
+
+function checkSourceText(result) {
+  if (!result) return t("unknown");
+  return result?.source === "agent"
+    ? t("agentCheckSource", { agent: result.agentKey })
+    : t("directCheckSource");
+}
+
+function localizedCheckStatus(status) {
+  return ["up", "down", "pending", "unsupported"].includes(status)
+    ? t(`checkStatus_${status}`)
+    : t("unknown");
+}
+
+function createTargetDetailFact(label, value, status) {
+  const fact = document.createElement("div");
+  if (status) fact.dataset.status = status;
+  const key = document.createElement("small");
+  const output = document.createElement("strong");
+  key.textContent = label;
+  output.textContent = value || "–";
+  output.title = output.textContent;
+  fact.append(key, output);
+  return fact;
+}
+
+function createTargetCheckRow(label, result) {
+  const status = result?.status ?? "pending";
+  const row = document.createElement("article");
+  row.className = "target-check-row";
+  row.dataset.status = status;
+  const state = document.createElement("i");
+  state.className = "status-indicator";
+  state.setAttribute("aria-hidden", "true");
+  const copy = document.createElement("div");
+  const title = document.createElement("strong");
+  const detail = document.createElement("small");
+  title.textContent = label;
+  detail.textContent = result?.detail || localizedCheckStatus(status);
+  copy.append(title, detail);
+  const metadata = document.createElement("div");
+  const source = document.createElement(result?.source === "agent" && account?.role === "admin" ? "button" : "span");
+  const time = document.createElement("time");
+  source.textContent = checkSourceText(result);
+  if (source instanceof HTMLButtonElement) {
+    source.type = "button";
+    source.className = "target-check-agent";
+    source.addEventListener("click", () => {
+      targetDetailsDialog.close();
+      openAgentDetailsByKey(result.agentKey).catch(() => { adminStatus.textContent = t("agentsLoadFailed"); });
+    });
+  }
+  const checkedAt = result?.checkedAt || result?.observedAt;
+  time.textContent = checkedAt ? new Date(checkedAt).toLocaleString(locale) : t("noCheckResult");
+  metadata.append(source, time);
+  if (Number.isFinite(result?.responseTimeMs)) {
+    const duration = document.createElement("span");
+    duration.textContent = `${result.responseTimeMs} ms`;
+    metadata.append(duration);
+  }
+  row.append(state, copy, metadata);
+  return row;
+}
+
+function createTargetDetailsSection(titleText, ...children) {
+  const section = document.createElement("section");
+  section.className = "target-details-section";
+  const heading = document.createElement("h3");
+  heading.textContent = titleText;
+  section.append(heading, ...children.filter(Boolean));
+  return section;
+}
+
+function createTargetHistoryDetails(history) {
+  if (!history) return null;
+  const grid = document.createElement("div");
+  grid.className = "target-details-facts";
+  grid.append(
+    createTargetDetailFact("24h", Number.isFinite(history.availability24h) ? `${history.availability24h}%` : "–"),
+    createTargetDetailFact("7d", Number.isFinite(history.availability7d) ? `${history.availability7d}%` : "–"),
+    createTargetDetailFact(t("currentStateSince"), history.statusChangedAt ? new Date(history.statusChangedAt).toLocaleString(locale) : t("never")),
+    createTargetDetailFact(t("lastOutage"), history.lastOutageAt ? new Date(history.lastOutageAt).toLocaleString(locale) : t("noRecordedOutage"))
+  );
+  return createTargetDetailsSection(t("availabilityHistory"), grid);
+}
+
+function renderTargetDetails() {
+  if (!selectedTargetDetails) return;
+  const { kind } = selectedTargetDetails;
+  const service = kind === "service" ? selectedTargetDetails : null;
+  const host = kind === "server" ? serverList().find((candidate) => candidate.id === selectedTargetDetails.id) : null;
+  const target = service?.item ?? host;
+  if (!target) return;
+  targetDetailsKicker.textContent = kind === "service" ? t("services") : t("servers");
+  targetDetailsTitle.textContent = target.name;
+  targetDetailsDescription.textContent = target.description || (kind === "service" ? safeDisplayUrl(target.url) : target.id);
+
+  let primary;
+  let owner;
+  let history;
+  let address;
+  const checks = [];
+  if (kind === "service") {
+    owner = { kind: "service", groupIndex: service.groupIndex, panelIndex: service.panelIndex, itemIndex: service.itemIndex };
+    primary = latestStatuses.find((item) => item.groupIndex === service.groupIndex
+      && item.panelIndex === service.panelIndex && item.itemIndex === service.itemIndex);
+    address = safeDisplayUrl(target.url);
+    checks.push([t("primaryCheck"), primary]);
+    if (checkEnabled(target.certificates)) checks.push(["TLS", latestCertificates.find((item) => sameOwner(item.owner, owner))]);
+    if (checkEnabled(target.dns)) checks.push(["DNS", latestDnsChecks.find((item) => sameOwner(item.owner, owner))]);
+    history = historyFor("service", `${service.group.id ?? service.groupIndex}:${target.id ?? target.url}`);
+  } else {
+    owner = { kind: "server", id: host.id };
+    primary = host.monitoringConfigured === false ? undefined : { ...host, detail: host.error };
+    address = host.monitoringConfigured === false
+      ? host.remoteConnection
+      : host.monitoringTarget || host.id;
+    if (host.monitoringConfigured !== false) checks.push([`Docker/${host.connectionType.toUpperCase()}`, primary]);
+    if (host.certificateMonitoring) checks.push(["TLS", latestCertificates.find((item) => sameOwner(item.owner, owner))]);
+    if (host.dnsMonitoring) checks.push(["DNS", latestDnsChecks.find((item) => sameOwner(item.owner, owner))]);
+    if (host.remoteConnection) {
+      const connection = remoteConnections.find((candidate) => candidate.id === host.remoteConnection);
+      const result = latestRemoteStatuses.find((candidate) => candidate.id === host.remoteConnection);
+      checks.push([connection?.protocol?.toUpperCase() || t("remoteAccess"), result]);
+    }
+    history = historyFor(host.monitoringConfigured === false ? "remote" : "monitoring", host.id);
+  }
+
+  const status = kind === "server"
+    ? serverOverallStatus(host)
+    : aggregateTargetStatus(checks.map(([, result]) => result ?? { status: "pending" }));
+  targetDetailsSummary.replaceChildren(
+    createTargetDetailFact(t("checkStatus"), localizedCheckStatus(status), status),
+    createTargetDetailFact(t("scopeState"), t(isInScope(target) ? "includedInScope" : "ignoredByScope")),
+    createTargetDetailFact(t("targetAddress"), address || "–"),
+    createTargetDetailFact(t("checkSource"), checkSourceText(primary))
+  );
+
+  const checkList = document.createElement("div");
+  checkList.className = "target-check-list";
+  if (checks.length) checkList.append(...checks.map(([label, result]) => createTargetCheckRow(label, result)));
+  else {
+    const empty = document.createElement("p");
+    empty.className = "proposal-empty";
+    empty.textContent = t("noChecksConfigured");
+    checkList.append(empty);
+  }
+  const sections = [createTargetDetailsSection(t("operationalChecks"), checkList)];
+  if (target["depends-on"]?.length) {
+    const dependencies = document.createElement("div");
+    dependencies.className = "target-dependency-list";
+    for (const dependencyId of target["depends-on"]) {
+      const server = serverList().find((candidate) => candidate.id === dependencyId);
+      const chip = document.createElement("span");
+      chip.dataset.status = server ? serverOverallStatus(server) : "down";
+      chip.textContent = server?.name ?? dependencyId;
+      dependencies.append(chip);
+    }
+    sections.push(createTargetDetailsSection(t("dependencies"), dependencies));
+  }
+  sections.push(createTargetHistoryDetails(history));
+  targetDetailsContent.replaceChildren(...sections.filter(Boolean));
+}
+
+function openTargetDetails(details) {
+  selectedTargetDetails = details;
+  renderTargetDetails();
+  if (!targetDetailsDialog.open) targetDetailsDialog.showModal();
+}
+
+async function openAgentDetailsByKey(agentKey) {
+  if (account?.role !== "admin") return;
+  let agent = latestAgents.find((candidate) => candidate.key === agentKey);
+  if (!agent) {
+    const response = await fetch("/api/admin/agents", { cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    latestAgents = (await response.json()).agents ?? [];
+    agent = latestAgents.find((candidate) => candidate.key === agentKey);
+  }
+  if (agent) openAgentDetails(agent);
 }
 
 function historyFor(targetType, targetId) {
   return latestHistory.targets?.find((item) => item.targetType === targetType && item.targetId === targetId);
-}
-
-function formatDuration(milliseconds) {
-  const minutes = Math.max(0, Math.floor(milliseconds / 60_000));
-  const days = Math.floor(minutes / 1440);
-  const hours = Math.floor((minutes % 1440) / 60);
-  const remainder = minutes % 60;
-  return [days ? `${days}d` : "", hours ? `${hours}h` : "", `${remainder}m`].filter(Boolean).join(" ");
-}
-
-function createHistoryStrip(history) {
-  if (!history) return null;
-  const container = document.createElement("div");
-  container.className = "target-history";
-  const values = document.createElement("span");
-  values.textContent = `24h ${history.availability24h ?? "–"}% · 7d ${history.availability7d ?? "–"}%`;
-  const duration = document.createElement("small");
-  duration.textContent = t("currentStateFor", { duration: formatDuration(Date.now() - new Date(history.statusChangedAt).getTime()) });
-  duration.title = `${t("currentStateSince")} ${new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }).format(new Date(history.statusChangedAt))}`;
-  const outage = document.createElement("small");
-  outage.textContent = history.lastOutageAt
-    ? `${t("lastOutage")} ${new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }).format(new Date(history.lastOutageAt))}`
-    : t("noRecordedOutage");
-  const timeline = document.createElement("span");
-  timeline.className = "mini-timeline";
-  for (const point of (latestHistory.timeline ?? []).filter((item) => item.targetType === history.targetType && item.targetId === history.targetId).slice(-24)) {
-    const bar = document.createElement("i");
-    bar.dataset.status = point.up === point.total ? "up" : point.up === 0 ? "down" : "mixed";
-    timeline.append(bar);
-  }
-  container.append(values, duration, outage);
-  if (timeline.children.length) container.append(timeline);
-  return container;
 }
 
 function renderTagFilters(element, bar, tags, activeTag, select) {
@@ -1261,36 +1477,11 @@ function sameOwner(candidate, owner) {
     && candidate.itemIndex === owner.itemIndex;
 }
 
-function createEmbeddedHealth(owner, { certificates = false, dns = false } = {}) {
-  const checks = [];
-  if (certificates) checks.push({ type: "TLS", result: latestCertificates.find((item) => sameOwner(item.owner, owner)) });
-  if (dns) checks.push({ type: "DNS", result: latestDnsChecks.find((item) => sameOwner(item.owner, owner)) });
-  if (!checks.length) return null;
-
-  const container = document.createElement("div");
-  container.className = "embedded-health";
-  for (const check of checks) {
-    const status = check.result?.status ?? "pending";
-    const item = document.createElement("span");
-    item.className = "embedded-check";
-    item.dataset.status = status;
-    const dot = document.createElement("i");
-    dot.className = "status-indicator";
-    dot.setAttribute("aria-hidden", "true");
-    const label = document.createElement("strong");
-    label.textContent = check.type;
-    const detail = document.createElement("small");
-    if (!check.result) detail.textContent = t("checking");
-    else if (check.type === "TLS" && check.result.status === "up" && Number.isFinite(check.result.daysRemaining)) {
-      detail.textContent = plural(check.result.daysRemaining, "day", "days");
-    } else if (check.type === "DNS" && check.result.status === "up") {
-      detail.textContent = `${check.result.answers.length} ${plural(check.result.answers.length, "answer", "answers")}`;
-    } else detail.textContent = check.result.status === "up" ? "Up" : "Down";
-    item.title = `${check.type}: ${detail.textContent}`;
-    item.append(dot, label, detail);
-    container.append(item);
-  }
-  return container;
+function aggregateTargetStatus(results) {
+  const statuses = results.filter(Boolean).map((result) => result.status ?? "pending");
+  if (statuses.includes("down") || statuses.includes("unsupported")) return "down";
+  if (statuses.includes("pending")) return "pending";
+  return statuses.length ? "up" : "pending";
 }
 
 function createServiceIcon(value, name) {
@@ -1337,7 +1528,7 @@ function createDashboardCard(item, group, panel, groupIndex, panelIndex, itemInd
   state.append(dot);
   const topMeta = document.createElement("span");
   topMeta.className = "card-top-meta";
-  topMeta.append(createScopeBadge(item), state);
+  topMeta.append(state);
   top.append(icon, topMeta);
 
   const content = document.createElement("span");
@@ -1354,21 +1545,6 @@ function createDashboardCard(item, group, panel, groupIndex, panelIndex, itemInd
     content.append(description);
   }
   if (item.tags?.length) content.append(createTagList(item.tags));
-  if (item["depends-on"]?.length) {
-    const dependencies = document.createElement("span");
-    dependencies.className = "service-dependencies";
-    dependencies.append(document.createTextNode(`${t("dependsOn")}: `));
-    for (const dependencyId of item["depends-on"]) {
-      const server = serverList().find((candidate) => candidate.id === dependencyId);
-      const chip = document.createElement("span");
-      chip.dataset.status = server ? serverOverallStatus(server) : "down";
-      chip.textContent = server?.name ?? dependencyId;
-      chip.title = server?.name ?? dependencyId;
-      dependencies.append(chip);
-    }
-    content.append(dependencies);
-  }
-
   let footer;
   if (url) {
     footer = document.createElement("span");
@@ -1378,21 +1554,19 @@ function createDashboardCard(item, group, panel, groupIndex, panelIndex, itemInd
     hostname.textContent = url.host;
     footer.append(hostname);
   }
-  const health = createEmbeddedHealth(
-    { kind: "service", groupIndex, panelIndex, itemIndex },
-    { certificates: checkEnabled(item.certificates), dns: checkEnabled(item.dns) }
-  );
-  if (health?.querySelector('[data-status="down"]')) card.dataset.healthStatus = "down";
   card.append(top, content);
-  if (health) card.append(health);
-  const history = createHistoryStrip(historyFor("service", `${group.id ?? groupIndex}:${item.id ?? item.url}`));
-  if (history) card.append(history);
   if (footer) card.append(footer);
   const shell = document.createElement("div");
   shell.className = "service-card-shell";
   const surface = document.createElement("div");
   surface.className = "service-card-surface";
-  surface.append(card, createFavoriteButton(serviceFavoriteKey(group, panel, item), item.favorite));
+  const utilities = document.createElement("div");
+  utilities.className = "service-card-utilities";
+  utilities.append(
+    createTargetInfoButton(() => openTargetDetails({ kind: "service", item, group, panel, groupIndex, panelIndex, itemIndex })),
+    createFavoriteButton(serviceFavoriteKey(group, panel, item), item.favorite)
+  );
+  surface.append(card, utilities);
   shell.append(surface);
   return configureLayoutCard(shell, cardLayout);
 }
@@ -1510,16 +1684,38 @@ function renderSelectedEnvironment(requestedSlug) {
   applyStatuses(latestStatuses);
 }
 
-const statusLabels = { up: "Up", down: "Down" };
 function applyStatuses(items) {
   for (const item of items) {
     const card = cardElements.get(`${item.groupIndex}:${item.panelIndex}:${item.itemIndex}`);
     if (!card) continue;
-    const label = [statusLabels[item.status] || t("unknown"), item.detail, Number.isFinite(item.responseTimeMs) ? `${item.responseTimeMs} ms` : ""]
+    const owner = { kind: "service", groupIndex: item.groupIndex, panelIndex: item.panelIndex, itemIndex: item.itemIndex };
+    const configured = serviceEntryForStatus(item)?.item;
+    const related = [
+      checkEnabled(configured?.certificates)
+        ? latestCertificates.find((result) => sameOwner(result.owner, owner)) ?? { name: "TLS", status: "pending" }
+        : null,
+      checkEnabled(configured?.dns)
+        ? latestDnsChecks.find((result) => sameOwner(result.owner, owner)) ?? { name: "DNS", status: "pending" }
+        : null
+    ].filter(Boolean);
+    const overallStatus = aggregateTargetStatus([item, ...related]);
+    const included = isInScope(configured);
+    const label = [
+      localizedCheckStatus(overallStatus), item.detail,
+      Number.isFinite(item.responseTimeMs) ? `${item.responseTimeMs} ms` : "",
+      ...related.map((result) => `${result.name || result.id}: ${localizedCheckStatus(result.status)}`)
+    ]
       .filter(Boolean).join(" · ");
-    card.dataset.status = item.status;
-    card.querySelector(".card-state").title = label;
-    card.querySelector(".card-state").setAttribute("aria-label", label);
+    card.dataset.status = included ? overallStatus : "ignored";
+    const stateLabel = included ? label : t("ignoredByScope");
+    card.querySelector(".card-state").title = stateLabel;
+    card.querySelector(".card-state").setAttribute("aria-label", stateLabel);
+    const infoButton = card.closest(".service-card-surface")?.querySelector(".target-info-button");
+    if (infoButton) {
+      infoButton.dataset.status = included ? overallStatus : "ignored";
+      infoButton.title = t(overallStatus === "down" && included ? "openTargetDetailsProblem" : "openTargetDetails");
+      infoButton.setAttribute("aria-label", infoButton.title);
+    }
   }
 }
 
@@ -1594,21 +1790,6 @@ function createStatsSection(title, className, ...metrics) {
   return section;
 }
 
-function createServerStatus(label, status, detail, className = "") {
-  const state = document.createElement("span");
-  state.className = `server-status${className ? ` ${className}` : ""}`;
-  state.dataset.status = status ?? "pending";
-  state.title = detail || t("remoteStatusChecking");
-  state.setAttribute("aria-label", `${label}: ${state.title}`);
-  const dot = document.createElement("i");
-  dot.className = "status-indicator";
-  dot.setAttribute("aria-hidden", "true");
-  const text = document.createElement("span");
-  text.textContent = label;
-  state.append(dot, text);
-  return state;
-}
-
 function createMonitoringCard(host, cardLayout) {
   const card = document.createElement("article");
   card.className = "monitoring-card";
@@ -1632,19 +1813,21 @@ function createMonitoringCard(host, cardLayout) {
   if (host.tags?.length) text.append(createTagList(host.tags));
   const meta = document.createElement("div");
   meta.className = "remote-card-meta";
-  meta.append(createScopeBadge(host));
-  if (host.monitoringConfigured !== false) {
-    meta.append(
-      createServerStatus(`Docker/${host.connectionType.toUpperCase()}`, host.status, host.status === "up" ? "Up" : `Down: ${host.error ?? t("unreachable")}`, "server-monitoring-state")
-    );
-  }
-  meta.append(createFavoriteButton(serverFavoriteKey(host), host.favorite));
+  meta.append(
+    createTargetState(serverOverallStatus(host), host.error, isInScope(host)),
+    createTargetInfoButton(
+      () => openTargetDetails({ kind: "server", id: host.id }),
+      isInScope(host) ? serverOverallStatus(host) : "ignored"
+    ),
+    createFavoriteButton(serverFavoriteKey(host), host.favorite)
+  );
   header.append(text, meta);
   card.append(header);
   if (host.monitoringConfigured !== false && (host.status === "down" || !host.metrics)) {
     const error = document.createElement("p");
     error.className = "monitoring-host-error";
-    error.textContent = host.error || t("monitoringUnavailable");
+    error.textContent = t("monitoringUnavailable");
+    error.title = host.error || error.textContent;
     card.append(error);
   } else if (host.monitoringConfigured !== false) {
     const hostStats = createStatsSection(
@@ -1665,16 +1848,6 @@ function createMonitoringCard(host, cardLayout) {
     card.append(hostStats, dockerStats);
   }
 
-  const health = createEmbeddedHealth(
-    { kind: "server", id: host.id },
-    { certificates: host.certificateMonitoring, dns: host.dnsMonitoring }
-  );
-  if (health?.querySelector('[data-status="down"]')) card.dataset.healthStatus = "down";
-  if (health) secondary.append(health);
-  const historyType = host.monitoringConfigured === false ? "remote" : "monitoring";
-  const history = createHistoryStrip(historyFor(historyType, host.id));
-  if (history) secondary.append(history);
-
   if (host.remoteConnection) {
     const connection = remoteConnections.find((candidate) => candidate.id === host.remoteConnection);
     const connectionStatus = latestRemoteStatuses.find((candidate) => candidate.id === host.remoteConnection);
@@ -1685,26 +1858,19 @@ function createMonitoringCard(host, cardLayout) {
       const button = document.createElement(remoteAllowed ? "button" : "span");
       if (remoteAllowed) button.type = "button";
       button.className = "server-remote-button";
-      button.textContent = remoteAllowed
+      button.dataset.status = connectionStatus?.status ?? "pending";
+      const remoteDot = document.createElement("i");
+      remoteDot.className = "status-indicator";
+      remoteDot.setAttribute("aria-hidden", "true");
+      const remoteLabel = document.createElement("span");
+      remoteLabel.textContent = remoteAllowed
         ? t("openProtocol", { protocol: connection.protocol.toUpperCase() })
         : t("remoteAccessRestricted");
+      button.append(remoteDot, remoteLabel);
+      button.title = connectionStatus?.detail || t("remoteStatusChecking");
       if (remoteAllowed) button.addEventListener("click", () => launchRemoteConnection(connection, button));
       if (host.monitoringConfigured === false) actions.classList.add("server-actions-remote-only");
-      actions.append(
-        createServerStatus(
-          connection.protocol.toUpperCase(),
-          connectionStatus?.status,
-          connectionStatus?.detail,
-          "server-remote-state"
-        ),
-        button
-      );
-      if (connectionStatus?.status === "down") {
-        const diagnostic = document.createElement("small");
-        diagnostic.className = "remote-diagnostic";
-        diagnostic.textContent = connectionStatus.detail;
-        actions.append(diagnostic);
-      }
+      actions.append(button);
     } else {
       actions.classList.add("server-actions-invalid");
       actions.textContent = t("remoteConnectionMissing", { id: host.remoteConnection });
@@ -2067,11 +2233,22 @@ function createOverviewModule({ title, href, icon, total, up, detail, status }) 
 }
 
 function serverOverallStatus(server) {
-  if (server.status === "down") return "down";
   const remoteStatus = server.remoteConnection
     ? latestRemoteStatuses.find((item) => item.id === server.remoteConnection)?.status
     : undefined;
-  return remoteStatus === "down" ? "down" : server.status;
+  const owner = { kind: "server", id: server.id };
+  const certificate = server.certificateMonitoring
+    ? latestCertificates.find((item) => sameOwner(item.owner, owner)) ?? { status: "pending" }
+    : null;
+  const dns = server.dnsMonitoring
+    ? latestDnsChecks.find((item) => sameOwner(item.owner, owner)) ?? { status: "pending" }
+    : null;
+  return aggregateTargetStatus([
+    server.monitoringConfigured === false ? null : { status: server.status },
+    server.remoteConnection ? { status: remoteStatus ?? "pending" } : null,
+    certificate,
+    dns
+  ]);
 }
 
 function historyEventRoute(event) {
@@ -2151,16 +2328,19 @@ function renderOverview() {
   const healthChecks = [...latestCertificates, ...latestDnsChecks].filter((item) => isOwnerInScope(item.owner));
   const serviceHealthDown = healthChecks.some((item) => item.status === "down" && item.owner?.kind === "service");
   const serverHealthDown = healthChecks.some((item) => item.status === "down" && item.owner?.kind === "server");
+  const serviceHealthPending = healthChecks.some((item) => item.status === "pending" && item.owner?.kind === "service");
+  const agentResultsPending = scopedServiceStatuses.some((item) => item.status === "pending")
+    || healthChecks.some((item) => item.status === "pending");
   const checks = [
     ...scopedServiceStatuses.map((item) => item.status),
     ...servers.map(serverOverallStatus),
     ...healthChecks.map((item) => item.status),
     ...enabledChannels.map((channel) => channel.ready ? "up" : "down")
-  ];
+  ].filter((status) => ["up", "down"].includes(status));
   const healthy = checks.filter((status) => status === "up").length;
   const score = checks.length ? Math.round(healthy / checks.length * 100) : null;
   scopeScoreElement.textContent = score === null ? "–" : `${score}%`;
-  scopeFocusElement.dataset.status = checks.includes("down") ? "down" : checks.length ? "up" : "pending";
+  scopeFocusElement.dataset.status = checks.includes("down") ? "down" : agentResultsPending ? "pending" : checks.length ? "up" : "pending";
   const inventoryTotal = allServices.length + allServers.length;
   const scopedTotal = scopedServiceEntries.length + servers.length;
   scopeMembershipElement.textContent = t("scopeMembership", { included: scopedTotal, ignored: inventoryTotal - scopedTotal });
@@ -2175,7 +2355,8 @@ function renderOverview() {
   const modules = [];
   if (appCapabilities.services) modules.push(createOverviewModule({
     title: t("services"), href: `#services/${groupSlugs[0] ?? ""}`, icon: "▦", total: serviceTotal, up: serviceUp,
-    detail: t("reachableTargets"), status: scopedServiceStatuses.some((item) => item.status === "down") || serviceHealthDown ? "down" : serviceTotal ? "up" : undefined
+    detail: t("reachableTargets"), status: scopedServiceStatuses.some((item) => item.status === "down") || serviceHealthDown
+      ? "down" : scopedServiceStatuses.some((item) => item.status === "pending") || serviceHealthPending ? "pending" : serviceTotal ? "up" : undefined
   }));
   if (appCapabilities.servers) modules.push(createOverviewModule({
     title: t("server"), href: `#servers/${serverGroupSlugs[0] ?? ""}`, icon: "⌁", total: servers.length, up: serverUp,
@@ -2223,7 +2404,7 @@ function renderOverview() {
   if (!issues.length) {
     const empty = document.createElement("p");
     empty.className = "overview-empty";
-    empty.textContent = checks.length ? t("allSystemsOperational") : t("waitingForChecks");
+    empty.textContent = checks.length && !agentResultsPending ? t("allSystemsOperational") : t("waitingForChecks");
     overviewIssuesElement.replaceChildren(empty);
   } else {
     overviewIssuesElement.replaceChildren(...issues.slice(0, 8).map((issue) => {
@@ -2560,6 +2741,7 @@ async function loadStatuses() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     latestStatuses = (await response.json()).items;
     applyStatuses(latestStatuses);
+    if (selectedTargetDetails) renderTargetDetails();
     renderOverview();
   } catch (error) { console.error("Statusprüfung fehlgeschlagen", error); }
 }
@@ -2587,6 +2769,7 @@ async function loadRemoteStatuses() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     latestRemoteStatuses = (await response.json()).items;
     renderMonitoring();
+    if (selectedTargetDetails) renderTargetDetails();
     renderOverview();
   } catch (error) { console.error("Remote-Statusprüfung fehlgeschlagen", error); }
 }
@@ -2600,6 +2783,7 @@ async function loadMonitoring() {
     monitoringHosts = result.hosts;
     monitoringErrorElement.hidden = true;
     renderMonitoring();
+    if (selectedTargetDetails) renderTargetDetails();
     renderSearchResults();
     renderOverview();
   } catch (error) {
@@ -2683,6 +2867,7 @@ async function loadHistory() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     latestHistory = await response.json();
     renderHistory();
+    if (selectedTargetDetails) renderTargetDetails();
   } catch (error) {
     console.error(t("historyLoadError", { error: error.message }));
   }
@@ -3200,7 +3385,7 @@ async function loadDiscoveryProposalCount() {
 }
 
 function selectAdminTab(name) {
-  const panes = { users: adminUsersPane, audit: adminAuditPane };
+  const panes = { users: adminUsersPane, agents: adminAgentsPane, audit: adminAuditPane };
   const selected = panes[name] ? name : "users";
   Object.entries(panes).forEach(([key, pane]) => { pane.hidden = key !== selected; });
   adminTabs.querySelectorAll("button").forEach((button) => {
@@ -3208,6 +3393,7 @@ function selectAdminTab(name) {
     else button.removeAttribute("aria-current");
   });
   if (selected === "users") loadUsers().catch(() => { adminStatus.textContent = t("usersLoadFailed"); });
+  if (selected === "agents") loadAgents().catch(() => { adminStatus.textContent = t("agentsLoadFailed"); });
   if (selected === "audit") loadAuditEvents().catch(() => { adminStatus.textContent = t("auditLoadFailed"); });
 }
 
@@ -3325,7 +3511,7 @@ async function loadPersonalPreferences() {
     appCapabilities.administration = isAdmin;
     settingsUserManagement.hidden = !isAdmin;
     settingsAudit.hidden = !isAdmin;
-    adminTabs.querySelectorAll('[data-admin-tab="users"], [data-admin-tab="audit"]').forEach((button) => { button.hidden = !isAdmin; });
+    adminTabs.querySelectorAll('[data-admin-tab="users"], [data-admin-tab="agents"], [data-admin-tab="audit"]').forEach((button) => { button.hidden = !isAdmin; });
     if (appCapabilities.inventory && account.role !== "admin") appCapabilities.inventory = false;
     serviceInboxButton.hidden = !(isAdmin && appCapabilities.inventory);
     if (isAdmin) selectAdminTab("users");
@@ -3374,6 +3560,286 @@ async function loadUsers() {
   }));
 }
 
+function showAgentSecret(value) {
+  agentSecretValue.textContent = value;
+  agentSecret.hidden = false;
+}
+
+function agentState(agent) {
+  return ["online", "offline", "revoked"].includes(agent.status)
+    ? agent.status
+    : agent.active ? "offline" : "revoked";
+}
+
+function formatAgentInterval(milliseconds) {
+  const seconds = Math.max(1, Math.round(Number(milliseconds ?? 0) / 1000));
+  if (seconds % 3600 === 0) return `${seconds / 3600}h`;
+  if (seconds % 60 === 0) return `${seconds / 60}m`;
+  return `${seconds}s`;
+}
+
+function createAgentFact(label, value) {
+  const fact = document.createElement("div");
+  const key = document.createElement("small");
+  const factValue = document.createElement("strong");
+  key.textContent = label;
+  factValue.textContent = value;
+  fact.append(key, factValue);
+  return fact;
+}
+
+function createAgentAssignmentCard(assignment) {
+  const statusValue = assignment.status || "pending";
+  const card = document.createElement("article");
+  card.className = "agent-assignment-card";
+  card.dataset.status = statusValue;
+  const header = document.createElement("header");
+  const type = document.createElement("span");
+  const status = document.createElement("span");
+  type.className = "agent-assignment-type";
+  type.textContent = assignment.type.toUpperCase();
+  status.className = "agent-assignment-status";
+  status.textContent = t(`checkStatus_${statusValue}`);
+  header.append(type, status);
+  const name = document.createElement("strong");
+  name.textContent = assignment.name;
+  const target = document.createElement("code");
+  target.textContent = assignment.target;
+  target.title = assignment.target;
+  const metadata = document.createElement("small");
+  const checkedAt = assignment.observedAt
+    ? `${t("lastCheck")}: ${new Date(assignment.observedAt).toLocaleString(locale)}`
+    : t("noCheckResult");
+  metadata.textContent = `${t("checkInterval", { interval: formatAgentInterval(assignment.intervalMs) })} · ${checkedAt}${Number.isFinite(assignment.responseTimeMs) ? ` · ${assignment.responseTimeMs} ms` : ""}`;
+  card.append(header, name, target, metadata);
+  if (assignment.detail) {
+    const detail = document.createElement("p");
+    detail.textContent = assignment.detail;
+    card.append(detail);
+  }
+  return card;
+}
+
+function agentAssignmentCounts(assignments) {
+  return {
+    problems: assignments.filter((assignment) => ["down", "unsupported"].includes(assignment.status)).length,
+    pending: assignments.filter((assignment) => !assignment.status || assignment.status === "pending").length,
+    healthy: assignments.filter((assignment) => assignment.status === "up").length,
+    all: assignments.length
+  };
+}
+
+function renderAgentDetails() {
+  if (!selectedAgent) return;
+  const assignments = selectedAgent.assignments ?? [];
+  const counts = agentAssignmentCounts(assignments);
+  const currentAgentState = agentState(selectedAgent);
+  agentDetailsTitle.textContent = selectedAgent.name;
+  agentDetailsDescription.textContent = `${t("agentTrafficDescription")} · ${selectedAgent.key}`;
+  agentDetailsFacts.replaceChildren(
+    createAgentFact(t("agentCapabilities"), selectedAgent.capabilities?.length ? selectedAgent.capabilities.join(", ") : t("noCapabilities")),
+    createAgentFact(
+      t("assignedChecks", { count: assignments.length }),
+      currentAgentState === "online"
+        ? counts.problems ? t("agentProblems", { count: counts.problems }) : t("agentAllHealthy")
+        : t(`agentState_${currentAgentState}`)
+    ),
+    createAgentFact(t("lastResult"), selectedAgent.lastResultAt ? new Date(selectedAgent.lastResultAt).toLocaleString(locale) : t("never")),
+    createAgentFact(t("lastSeen"), selectedAgent.lastSeenAt ? new Date(selectedAgent.lastSeenAt).toLocaleString(locale) : t("never"))
+  );
+  for (const button of agentDetailsFilters.querySelectorAll("button")) {
+    const filter = button.dataset.agentFilter;
+    button.setAttribute("aria-pressed", String(filter === agentDetailsFilter));
+    button.querySelector("output").textContent = counts[filter];
+  }
+  const query = agentDetailsQuery.trim().toLowerCase();
+  const visible = assignments.filter((assignment) => {
+    if (agentDetailsFilter === "problems" && !["down", "unsupported"].includes(assignment.status)) return false;
+    if (agentDetailsFilter === "pending" && assignment.status && assignment.status !== "pending") return false;
+    if (agentDetailsFilter === "healthy" && assignment.status !== "up") return false;
+    return !query || [assignment.name, assignment.target, assignment.type, assignment.detail]
+      .some((value) => String(value ?? "").toLowerCase().includes(query));
+  });
+  agentDetailsContent.replaceChildren();
+  const groups = new Map();
+  for (const assignment of visible) {
+    const type = assignment.type.toUpperCase();
+    if (!groups.has(type)) groups.set(type, []);
+    groups.get(type).push(assignment);
+  }
+  for (const [type, groupAssignments] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+    const section = document.createElement("section");
+    section.className = "agent-assignment-group";
+    const heading = document.createElement("header");
+    const title = document.createElement("h3");
+    const count = document.createElement("output");
+    title.textContent = t("agentCheckGroup", { type });
+    count.textContent = groupAssignments.length;
+    heading.append(title, count);
+    const grid = document.createElement("div");
+    grid.className = "agent-assignment-grid";
+    grid.append(...groupAssignments.map(createAgentAssignmentCard));
+    section.append(heading, grid);
+    agentDetailsContent.append(section);
+  }
+  if (!visible.length) {
+    const empty = document.createElement("p");
+    empty.className = "proposal-empty";
+    empty.textContent = assignments.length ? t("noMatchingTargets") : t("noCheckResult");
+    agentDetailsContent.append(empty);
+  }
+}
+
+function openAgentDetails(agent) {
+  selectedAgent = agent;
+  agentDetailsQuery = "";
+  agentDetailsSearch.value = "";
+  const counts = agentAssignmentCounts(agent.assignments ?? []);
+  agentDetailsFilter = counts.problems ? "problems" : "all";
+  renderAgentDetails();
+  if (!agentDetailsDialog.open) agentDetailsDialog.showModal();
+}
+
+async function loadAgents() {
+  if (account?.role !== "admin") return;
+  const response = await fetch("/api/admin/agents", { cache: "no-store" });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const { agents } = await response.json();
+  latestAgents = agents;
+  adminAgentsList.replaceChildren(...agents.map((agent) => {
+    const row = document.createElement("div");
+    row.className = "settings-user-row agent-row";
+    row.dataset.status = agentState(agent);
+    const copy = document.createElement("span");
+    const name = document.createElement("strong");
+    const meta = document.createElement("small");
+    name.textContent = agent.name;
+    const lastSeen = agent.lastSeenAt ? new Date(agent.lastSeenAt).toLocaleString(locale) : t("never");
+    const workload = t("assignedChecks", { count: agent.assignedTasks ?? 0 });
+    const problemCount = agentAssignmentCounts(agent.assignments ?? []).problems;
+    const capabilityGap = agent.missingCapabilities?.length
+      ? ` · ${t("missingAgentCapabilities", { capabilities: agent.missingCapabilities.join(", ") })}`
+      : "";
+    const rotationState = agent.rotationRequestedAt ? ` · ${t("rotationPending")}` : "";
+    const key = agent.key ? ` · ${agent.key}` : "";
+    const health = agentState(agent) !== "online"
+      ? ""
+      : problemCount ? ` · ${t("agentProblems", { count: problemCount })}` : ` · ${t("agentAllHealthy")}`;
+    meta.textContent = `${t(`agentState_${agentState(agent)}`)}${rotationState}${key} · ${workload}${health}${capabilityGap} · ${t("lastSeen")}: ${lastSeen}`;
+    copy.append(name, meta);
+    row.append(copy);
+    const actions = document.createElement("div");
+    actions.className = "agent-actions";
+    const details = document.createElement("button");
+    details.type = "button";
+    details.textContent = t("viewAgentDetails");
+    details.addEventListener("click", () => openAgentDetails(agent));
+    actions.append(details);
+    if (agent.active) {
+      const rotate = document.createElement("button");
+      rotate.type = "button";
+      rotate.textContent = agent.rotationRequestedAt ? t("rotationPending") : t("rotateCredential");
+      rotate.disabled = Boolean(agent.rotationRequestedAt);
+      rotate.addEventListener("click", async () => {
+        if (!window.confirm(t("rotateCredentialConfirm"))) return;
+        rotate.disabled = true;
+        try {
+          const result = await fetch(`/api/admin/agents/${encodeURIComponent(agent.id)}/rotate`, { method: "POST" });
+          const payload = await result.json().catch(() => ({}));
+          if (!result.ok) throw new Error(payload.error || `HTTP ${result.status}`);
+          adminStatus.textContent = t("rotationRequested");
+          await loadAgents();
+        } catch (error) { adminStatus.textContent = t("agentUpdateFailed", { error: error.message }); }
+        finally { rotate.disabled = false; }
+      });
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.textContent = t("revokeAgent");
+      revoke.addEventListener("click", async () => {
+        if (!window.confirm(t("revokeAgentConfirm"))) return;
+        revoke.disabled = true;
+        try {
+          const result = await fetch(`/api/admin/agents/${encodeURIComponent(agent.id)}/revoke`, { method: "POST" });
+          const payload = await result.json().catch(() => ({}));
+          if (!result.ok) throw new Error(payload.error || `HTTP ${result.status}`);
+          await loadAgents();
+        } catch (error) { adminStatus.textContent = t("agentUpdateFailed", { error: error.message }); }
+        finally { revoke.disabled = false; }
+      });
+      actions.append(rotate, revoke);
+    } else {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = t("deleteAgent");
+      remove.addEventListener("click", async () => {
+        if (!window.confirm(t("deleteAgentConfirm"))) return;
+        remove.disabled = true;
+        try {
+          const result = await fetch(`/api/admin/agents/${encodeURIComponent(agent.id)}`, { method: "DELETE" });
+          const payload = await result.json().catch(() => ({}));
+          if (!result.ok) throw new Error(payload.error || `HTTP ${result.status}`);
+          adminStatus.textContent = t("agentDeleted");
+          await loadAgents();
+        } catch (error) { adminStatus.textContent = t("agentUpdateFailed", { error: error.message }); }
+        finally { remove.disabled = false; }
+      });
+      actions.append(remove);
+    }
+    row.append(actions);
+    return row;
+  }));
+  if (!agents.length) {
+    const empty = document.createElement("p");
+    empty.className = "settings-empty";
+    empty.textContent = t("noAgents");
+    adminAgentsList.append(empty);
+  }
+}
+
+agentDetailsClose.addEventListener("click", () => agentDetailsDialog.close());
+agentDetailsDialog.addEventListener("click", (event) => {
+  if (event.target === agentDetailsDialog) agentDetailsDialog.close();
+});
+agentDetailsDialog.addEventListener("close", () => { selectedAgent = undefined; });
+agentDetailsFilters.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-agent-filter]");
+  if (!button) return;
+  agentDetailsFilter = button.dataset.agentFilter;
+  renderAgentDetails();
+});
+agentDetailsSearch.addEventListener("input", () => {
+  agentDetailsQuery = agentDetailsSearch.value;
+  renderAgentDetails();
+});
+targetDetailsClose.addEventListener("click", () => targetDetailsDialog.close());
+targetDetailsDialog.addEventListener("click", (event) => {
+  if (event.target === targetDetailsDialog) targetDetailsDialog.close();
+});
+targetDetailsDialog.addEventListener("close", () => { selectedTargetDetails = undefined; });
+
+agentEnrollmentCreate.addEventListener("click", async () => {
+  agentEnrollmentCreate.disabled = true;
+  adminStatus.textContent = "";
+  try {
+    const response = await fetch("/api/admin/agents/enrollments", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: agentEnrollmentName.value, expiresInMinutes: Number(agentEnrollmentExpiry.value) })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+    showAgentSecret(payload.enrollment.token);
+    agentEnrollmentName.value = "";
+  } catch (error) { adminStatus.textContent = t("enrollmentCreateFailed", { error: error.message }); }
+  finally { agentEnrollmentCreate.disabled = false; }
+});
+
+agentSecretCopy.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(agentSecretValue.textContent);
+    adminStatus.textContent = t("credentialCopied");
+  } catch { adminStatus.textContent = t("clipboardUnavailable"); }
+});
+
 async function loadAuditEvents() {
   if (account?.role !== "admin") return;
   const response = await fetch("/api/admin/audit?limit=40", { cache: "no-store" });
@@ -3391,7 +3857,8 @@ async function loadAuditEvents() {
       : event.targetId;
     const targetKey = {
       user: "auditTargetUser", channel: "auditTargetChannel", connection: "auditTargetConnection",
-      session: "auditTargetSession", maintenance: "auditTargetMaintenance", "discovery-proposal": "auditTargetDiscoveryProposal"
+      session: "auditTargetSession", maintenance: "auditTargetMaintenance", "discovery-proposal": "auditTargetDiscoveryProposal",
+      agent: "auditTargetAgent"
     }[event.targetType] || "auditTargetScope";
     detail.textContent = t("auditActorAndTarget", {
       actor: event.actor || t("auditSystemActor"),

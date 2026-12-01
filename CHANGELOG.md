@@ -2,7 +2,24 @@
 
 All notable changes to Scope are documented here. Versions follow semantic versioning.
 
-## Unreleased
+## 1.2.0 - 2026-12-01
+
+- Require Alpine OpenSSL runtime libraries with the fix for CVE-2026-124709 in both container images.
+
+- Added the optional, outbound-only Scope Agent for explicitly assigned HTTP, TCP, DNS, TLS and Docker checks across network zones while preserving all agentless connection modes.
+- Added a separate least-privilege agent image with stable config-driven keys, capability negotiation and no inbound management port or arbitrary command execution.
+- Added signed, offline-generated one-time enrollment tokens, hashed long-lived credentials, seamless credential rotation, revocation, cleanup and lifecycle audit events.
+- Reused the existing service, DNS, certificate and Docker-host views for agent results without silently falling back to a central probe.
+- Distinguished unavailable agents and stale results from unavailable monitored targets so agent outages do not become false endpoint incidents.
+- Kept probe intervals independent from heartbeats, bounded disconnected result buffering and submissions, and made check concurrency configurable for larger inventories.
+- Added agent administration with explicit connectivity states, assigned task/type counts, last-result timestamps and warnings for missing capabilities.
+- Added a searchable, status-filtered per-agent traffic view grouped by check type, with dedicated problem, pending and healthy filters, safe target summaries, intervals, current result state and concise connection/assignment container logs.
+- Added a shared service/server details view for check evidence, agent sources, dependencies and availability history while keeping dashboard cards focused on one aggregate status and their primary action.
+- Made service and server information controls highlight actionable target failures while healthy, pending and ignored targets remain visually quiet.
+- Standardized SSH and RDP actions as dedicated server-card footers across XS through full card layouts so remote controls no longer drift with panel width or monitoring content; compact cards use the full width while wider cards keep one consistent right-aligned action.
+- Made agent sources in target details open the responsible agent directly for administrators without adding another permanent badge to every card.
+- Added agent-assisted Docker monitoring over explicitly configured TCP, TLS or deliberately mounted socket connections so one zone agent can serve multiple reachable hosts.
+- Added container CI coverage that builds the independent agent image, performs signed enrollment and verifies the persisted active identity against a live Scope instance.
 
 ## 1.1.1 - 2026-11-18
 

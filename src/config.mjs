@@ -70,7 +70,7 @@ export function validateConfig(config) {
           throw new Error(`${itemPath} muss ein Objekt sein.`);
         }
         const unknownKey = Object.keys(item).find((key) => ![
-          "id", "type", "name", "description", "url", "icon", "tags", "favorite", "scope", "depends-on", "certificates", "dns", "health"
+          "id", "type", "name", "description", "url", "icon", "tags", "favorite", "scope", "depends-on", "certificates", "dns", "health", "agent"
         ].includes(key));
         if (unknownKey) throw new Error(`${itemPath}.${unknownKey} ist unbekannt.`);
         if (item.type !== undefined && item.type !== "link") {
@@ -84,6 +84,10 @@ export function validateConfig(config) {
         assertString(item.description, `${itemPath}.description`);
         assertString(item.icon, `${itemPath}.icon`);
         assertString(item.url, `${itemPath}.url`);
+        assertString(item.agent, `${itemPath}.agent`);
+        if (item.agent !== undefined && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(item.agent)) {
+          throw new Error(`${itemPath}.agent ist ungültig.`);
+        }
         if (item.favorite !== undefined && typeof item.favorite !== "boolean") {
           throw new Error(`${itemPath}.favorite muss true oder false sein.`);
         }
@@ -117,9 +121,23 @@ export function validateConfig(config) {
             throw new Error(`${itemPath}.health muss ein Objekt sein.`);
           }
           const unknownHealthKey = Object.keys(item.health).find((key) => ![
-            "path", "method", "expected-status", "follow-redirects", "timeout-ms"
+            "type", "path", "method", "expected-status", "follow-redirects", "timeout-ms", "hostname", "port", "agent"
           ].includes(key));
           if (unknownHealthKey) throw new Error(`${itemPath}.health.${unknownHealthKey} ist unbekannt.`);
+          if (item.health.type !== undefined && !["http", "tcp"].includes(item.health.type)) {
+            throw new Error(`${itemPath}.health.type muss http oder tcp sein.`);
+          }
+          if (item.health.type === "tcp" && item.health.hostname === undefined && item.url === undefined) {
+            throw new Error(`${itemPath}.health benötigt für TCP hostname oder url.`);
+          }
+          assertString(item.health.hostname, `${itemPath}.health.hostname`);
+          assertString(item.health.agent, `${itemPath}.health.agent`);
+          if (item.health.agent !== undefined && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(item.health.agent)) {
+            throw new Error(`${itemPath}.health.agent ist ungültig.`);
+          }
+          if (item.health.port !== undefined && (!Number.isInteger(item.health.port) || item.health.port < 1 || item.health.port > 65535)) {
+            throw new Error(`${itemPath}.health.port muss zwischen 1 und 65535 liegen.`);
+          }
           if (item.health.path !== undefined && (typeof item.health.path !== "string" || !item.health.path.startsWith("/"))) {
             throw new Error(`${itemPath}.health.path muss mit / beginnen.`);
           }

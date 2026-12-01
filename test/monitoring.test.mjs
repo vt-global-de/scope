@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { collectDockerHost, collectDockerMetrics, dockerApiRequest } from "../src/monitoring.mjs";
+import { collectDockerHost, collectDockerMetrics, createMonitoringCollector, dockerApiRequest } from "../src/monitoring.mjs";
 
 const responses = {
   "/info": { NCPU: 2, MemTotal: 8_000 },
@@ -92,4 +92,25 @@ test("returns connection errors without exposing config internals", async () => 
   assert.equal(result.status, "down");
   assert.match(result.error, /connection refused/);
   assert.equal(result.connectionType, "tcp");
+});
+
+test("uses agent results only for explicitly assigned Docker hosts", async () => {
+  const hosts = [
+    { id: "agent-host", name: "Agent host", agent: "dev-area", connection: { type: "tls", hostname: "docker-02" } },
+    { id: "direct-host", name: "Direct host", connection: { type: "tcp", hostname: "docker-03" } }
+  ];
+  const calls = [];
+  const collect = createMonitoringCollector(async () => ({ hosts }), {
+    ttlMs: 60_000,
+    agentResult: async (key, id) => {
+      calls.push({ key, id });
+      return { status: "up", source: "agent", agentKey: key, metrics: { containersTotal: 2 } };
+    },
+    dockerRequestImpl: async (_connection, path) => responses[path]
+  });
+  const result = await collect();
+  assert.deepEqual(calls, [{ key: "dev-area", id: "monitoring:agent-host" }]);
+  assert.equal(result[0].source, "agent");
+  assert.equal(result[0].metrics.containersTotal, 2);
+  assert.equal(result[1].status, "up");
 });

@@ -129,10 +129,18 @@ export function createMonitoringCollector(getConfig, options = {}) {
     const config = await getConfig();
     const hosts = config.hosts.filter((host) => host.enabled !== false);
     const nextSignature = JSON.stringify(hosts);
-    if (cache && signature === nextSignature && Date.now() - cachedAt < ttlMs) return cache;
+    const effectiveTtlMs = hosts.some((host) => host.agent) ? Math.min(ttlMs, 5000) : ttlMs;
+    if (cache && signature === nextSignature && Date.now() - cachedAt < effectiveTtlMs) return cache;
     if (pending && signature === nextSignature) return pending;
     signature = nextSignature;
-    const current = mapWithConcurrency(hosts, options.concurrency ?? 8, (host) => collectDockerHost(host, options));
+    const current = mapWithConcurrency(hosts, options.concurrency ?? 8, async (host) => {
+      if (!host.agent || !options.agentResult) return collectDockerHost(host, options);
+      const result = await options.agentResult(host.agent, `monitoring:${host.id}`, Math.max(180_000, ttlMs * 3));
+      return {
+        ...toPublicMonitoringHost(host), ...result,
+        ...(result.status === "up" ? {} : { error: result.detail })
+      };
+    });
     pending = current;
     try {
       const result = await current;

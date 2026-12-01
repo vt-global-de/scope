@@ -4,6 +4,8 @@ import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stringify as stringifyYaml } from "yaml";
 import { createCertificateChecker } from "./certificates.mjs";
+import { createAgentService } from "./agents.mjs";
+import { buildAgentTasks, createAgentResultReader } from "./agent-tasks.mjs";
 import { createDatabase } from "./database.mjs";
 import { createDnsChecker } from "./dns-checks.mjs";
 import { createCachedLookup } from "./dns-cache.mjs";
@@ -84,10 +86,31 @@ const getRemoteConfig = async () => toRemoteConfig(await getServersConfig());
 const getMonitoringConfig = async () => toMonitoringConfig(await getServersConfig());
 const packageInfo = JSON.parse(await readFile(resolve(rootDir, "package.json"), "utf8"));
 const database = createDatabase();
+const getAgentTasks = async (agentKey) => buildAgentTasks(await getInventory(), {
+  serviceIntervalMs: Number.parseInt(process.env.STATUS_CACHE_TTL_MS ?? "60000", 10),
+  monitoringIntervalMs: Number.parseInt(process.env.MONITORING_CACHE_TTL_MS ?? "60000", 10),
+  dnsIntervalMs: Number.parseInt(process.env.DNS_CACHE_TTL_MS ?? "300000", 10),
+  tlsIntervalMs: Number.parseInt(process.env.CERTIFICATE_CACHE_TTL_MS ?? "3600000", 10)
+})
+  .filter((task) => task.agentKey === agentKey);
+const agents = createAgentService({ database, getTasks: getAgentTasks });
+const getAgentResult = createAgentResultReader(database, {
+  offlineAfterMs: Number.parseInt(process.env.SCOPE_AGENT_OFFLINE_AFTER_MS ?? "90000", 10),
+  resultMaxAgeMs: Number.parseInt(process.env.SCOPE_AGENT_RESULT_MAX_AGE_MS ?? "180000", 10)
+});
 const notificationIcon = createNotificationIconPng();
 const notificationDispatcher = createNotificationDispatcher({ database, getInventory, instanceUrl });
 const userAuthenticator = createUserAuthenticator(database);
 const metrics = createMetricsRegistry({ version: packageInfo.version });
+
+async function recordAgentAudit(event) {
+  try {
+    await database.recordAudit(event);
+  } catch (error) {
+    console.error(`Agent-Audit konnte nicht gespeichert werden (${event.action}): ${error.message}`);
+  }
+}
+
 let shuttingDown = false;
 let startupFailure;
 const checkConcurrency = Number.parseInt(process.env.STATUS_CHECK_CONCURRENCY ?? "8", 10);
@@ -104,7 +127,8 @@ const getStatuses = createStatusChecker(getConfig, {
   timeoutMs: Number.parseInt(process.env.STATUS_CHECK_TIMEOUT_MS ?? "4000", 10),
   ttlMs: Number.parseInt(process.env.STATUS_CACHE_TTL_MS ?? "60000", 10),
   concurrency: checkConcurrency,
-  lookup: cachedLookup
+  lookup: cachedLookup,
+  agentResult: getAgentResult
 });
 const remoteStatusOptions = {
   timeoutMs: Number.parseInt(process.env.REMOTE_STATUS_CHECK_TIMEOUT_MS ?? "3000", 10),
@@ -119,7 +143,8 @@ const getMonitoring = createMonitoringCollector(getMonitoringConfig, {
   timeoutMs: Number.parseInt(process.env.MONITORING_CHECK_TIMEOUT_MS ?? "15000", 10),
   ttlMs: Number.parseInt(process.env.MONITORING_CACHE_TTL_MS ?? "60000", 10),
   concurrency: checkConcurrency,
-  lookup: cachedLookup
+  lookup: cachedLookup,
+  agentResult: getAgentResult
 });
 const getDiscovery = createDiscoveryManager(getInventory, {
   timeoutMs: Number.parseInt(process.env.DISCOVERY_TIMEOUT_MS ?? "5000", 10),
@@ -264,7 +289,8 @@ const getCertificateStatuses = createCertificateChecker(async () => {
   timeoutMs: Number.parseInt(process.env.CERTIFICATE_CHECK_TIMEOUT_MS ?? "5000", 10),
   ttlMs: Number.parseInt(process.env.CERTIFICATE_CACHE_TTL_MS ?? "3600000", 10),
   concurrency: checkConcurrency,
-  lookup: cachedLookup
+  lookup: cachedLookup,
+  agentResult: getAgentResult
 });
 const getDnsStatuses = createDnsChecker(async () => {
   const inventory = await getInventory();
@@ -272,7 +298,8 @@ const getDnsStatuses = createDnsChecker(async () => {
 }, {
   timeoutMs: Number.parseInt(process.env.DNS_CHECK_TIMEOUT_MS ?? "4000", 10),
   ttlMs: Number.parseInt(process.env.DNS_CACHE_TTL_MS ?? "300000", 10),
-  concurrency: checkConcurrency
+  concurrency: checkConcurrency,
+  agentResult: getAgentResult
 });
 
 const mimeTypes = {
@@ -321,7 +348,9 @@ function metricRoute(pathname) {
     .replace(/^\/api\/remote\/connections\/[^/]+\/launch$/, "/api/remote/connections/:id/launch")
     .replace(/^\/api\/remote\/sessions\/[^/]+\/diagnostics$/, "/api/remote/sessions/:id/diagnostics")
     .replace(/^\/api\/remote\/sessions\/[^/]+$/, "/api/remote/sessions/:id")
-    .replace(/^\/api\/admin\/users\/[^/]+\/active$/, "/api/admin/users/:id/active");
+    .replace(/^\/api\/admin\/users\/[^/]+\/active$/, "/api/admin/users/:id/active")
+    .replace(/^\/api\/admin\/agents\/[^/]+\/(rotate|revoke)$/, "/api/admin/agents/:id/:action")
+    .replace(/^\/api\/admin\/agents\/[^/]+$/, "/api/admin/agents/:id");
 }
 
 export function requestOriginAllowed(request, publicUrl = instanceUrl) {
@@ -408,7 +437,7 @@ async function launchConnection(connectionId, request) {
 }
 
 async function persistStatuses(targetType, items, mapper = (item) => item) {
-  const entries = items.map(mapper).filter(Boolean).map((entry) => ({
+  const entries = items.map(mapper).filter((entry) => entry && ["up", "down"].includes(entry.status)).map((entry) => ({
     targetType,
     targetId: String(entry.targetId ?? entry.id),
     name: entry.name ?? entry.id,
@@ -614,6 +643,41 @@ export function buildServer() {
         sendJson(response, 200, { authenticated: false });
         return;
       }
+      if (request.method === "POST" && url.pathname === "/api/agent/enroll") {
+        const body = await readJson(request, 16_384);
+        const result = await agents.enroll(body);
+        await recordAgentAudit({
+          actor: `agent:${result.agent.id}`, action: "agent.enrolled", targetType: "agent",
+          targetId: result.agent.id, detail: { name: result.agent.name, key: result.agent.key, capabilities: result.agent.capabilities },
+          remoteAddress: remoteAddress(request)
+        });
+        sendJson(response, 201, result);
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/agent/heartbeat") {
+        const body = await readJson(request, 16_384);
+        sendJson(response, 200, await agents.heartbeat(request.headers.authorization, body));
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/agent/results") {
+        const body = await readJson(request, 1_048_576);
+        sendJson(response, 202, await agents.submitResults(request.headers.authorization, body));
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/agent/rotation/stage") {
+        const body = await readJson(request, 16_384);
+        sendJson(response, 200, await agents.stageRotation(request.headers.authorization, body));
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/agent/rotation/confirm") {
+        const result = await agents.confirmRotation(request.headers.authorization);
+        await recordAgentAudit({
+          actor: `agent:${result.agent.id}`, action: "agent.credential_rotated", targetType: "agent",
+          targetId: result.agent.id, remoteAddress: remoteAddress(request)
+        });
+        sendJson(response, 200, result);
+        return;
+      }
       if ((request.method === "GET" || request.method === "HEAD") && ["/login", "/login.html"].includes(url.pathname)) {
         if (!passwordAuthEnabled || await authenticatedUser(request)) redirect(response, "/");
         else await serveStatic("/login.html", response);
@@ -671,6 +735,61 @@ export function buildServer() {
         const user = await authenticatedUser(request);
         if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
         sendJson(response, 200, { users: await database.listUsers() });
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/api/admin/agents") {
+        const user = await authenticatedUser(request);
+        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        sendJson(response, 200, { agents: await agents.list() });
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/admin/agents/enrollments") {
+        const user = await authenticatedUser(request);
+        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const body = await readJson(request);
+        const enrollment = await agents.createEnrollment({
+          name: body.name, expiresInMinutes: body.expiresInMinutes, createdBy: user.username
+        });
+        await recordAgentAudit({
+          actor: user.username, action: "agent.enrollment_created", targetType: "agent", targetId: "pending",
+          detail: { name: String(body.name ?? "").trim(), expiresAt: enrollment.expiresAt }, remoteAddress: remoteAddress(request)
+        });
+        sendJson(response, 201, { enrollment });
+        return;
+      }
+      const agentActionMatch = url.pathname.match(/^\/api\/admin\/agents\/([0-9a-f-]{36})\/(rotate|revoke)$/i);
+      if (request.method === "POST" && agentActionMatch) {
+        const user = await authenticatedUser(request);
+        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const [, agentId, action] = agentActionMatch;
+        if (action === "rotate") {
+          const rotated = await agents.rotate(agentId);
+          await recordAgentAudit({
+            actor: user.username, action: "agent.credential_rotation_requested", targetType: "agent", targetId: agentId,
+            remoteAddress: remoteAddress(request)
+          });
+          sendJson(response, 200, rotated);
+        } else {
+          await agents.revoke(agentId);
+          await recordAgentAudit({
+            actor: user.username, action: "agent.revoked", targetType: "agent", targetId: agentId,
+            remoteAddress: remoteAddress(request)
+          });
+          sendJson(response, 200, { revoked: true });
+        }
+        return;
+      }
+      const agentDeleteMatch = url.pathname.match(/^\/api\/admin\/agents\/([0-9a-f-]{36})$/i);
+      if (request.method === "DELETE" && agentDeleteMatch) {
+        const user = await authenticatedUser(request);
+        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const agentId = agentDeleteMatch[1];
+        await agents.delete(agentId);
+        await recordAgentAudit({
+          actor: user.username, action: "agent.deleted", targetType: "agent", targetId: agentId,
+          remoteAddress: remoteAddress(request)
+        });
+        sendJson(response, 200, { deleted: true });
         return;
       }
       if (request.method === "POST" && url.pathname === "/api/admin/users") {

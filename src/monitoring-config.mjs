@@ -22,6 +22,10 @@ export function validateMonitoringConfig(config) {
     assertString(host.name, `${path}.name`, { required: true });
     assertString(host.description, `${path}.description`);
     assertString(host.environment, `${path}.environment`);
+    assertString(host.agent, `${path}.agent`);
+    if (host.agent !== undefined && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(host.agent)) {
+      throw new Error(`${path}.agent ist ungültig.`);
+    }
     assertString(host.groupId, `${path}.groupId`);
     assertString(host.groupName, `${path}.groupName`);
     assertString(host.category, `${path}.category`);
@@ -85,6 +89,10 @@ export function resolveMonitoringHost(host) {
 }
 
 export function toPublicMonitoringHost(host) {
+  const defaultPort = host.connection.type === "tls" ? 2376 : 2375;
+  const monitoringTarget = host.connection.type === "socket"
+    ? host.connection.path ?? "/var/run/docker.sock"
+    : `${host.connection.hostname}:${host.connection.port ?? defaultPort}`;
   return {
     id: host.id,
     name: host.name,
@@ -99,7 +107,9 @@ export function toPublicMonitoringHost(host) {
     tags: host.tags ?? [],
     favorite: host.favorite === true,
     ...(host.scope ? { scope: host.scope } : {}),
+    ...(host.agent ? { agent: host.agent } : {}),
     connectionType: host.connection.type,
+    monitoringTarget,
     remoteConnection: host["remote-connection"] ?? null,
     certificateMonitoring: host.certificateMonitoring === true,
     dnsMonitoring: host.dnsMonitoring === true

@@ -1,0 +1,26 @@
+services:
+  scope-agent:
+    image: ${SCOPE_AGENT_IMAGE:-ghcr.io/vt-global-de/scope-agent:1.2.0}
+    container_name: scope-agent
+    restart: unless-stopped
+    environment:
+      SCOPE_SERVER_URL: ${SCOPE_SERVER_URL:?set SCOPE_SERVER_URL}
+      SCOPE_AGENT_KEY: ${SCOPE_AGENT_KEY:?set SCOPE_AGENT_KEY}
+      SCOPE_AGENT_NAME: ${SCOPE_AGENT_NAME:-}
+      SCOPE_AGENT_ENROLLMENT_TOKEN: ${SCOPE_AGENT_ENROLLMENT_TOKEN:-}
+      SCOPE_AGENT_CAPABILITIES: ${SCOPE_AGENT_CAPABILITIES:-http,tcp,dns,tls}
+      SCOPE_AGENT_HEARTBEAT_INTERVAL_MS: ${SCOPE_AGENT_HEARTBEAT_INTERVAL_MS:-30000}
+      SCOPE_AGENT_CHECK_CONCURRENCY: ${SCOPE_AGENT_CHECK_CONCURRENCY:-4}
+      SCOPE_AGENT_ALLOW_INSECURE: ${SCOPE_AGENT_ALLOW_INSECURE:-false}
+    volumes:
+      - scope_agent_identity:/var/lib/scope-agent
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  scope_agent_identity:

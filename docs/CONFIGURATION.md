@@ -18,6 +18,12 @@ Stable IDs are part of the configuration contract. Do not change group, category
 
 The version 1 schema remains backward compatible throughout Scope 1.x. Removed or renamed fields require a new inventory version and an explicit migration guide.
 
+## Optional Scope Agent
+
+Scope 1.2 introduces an optional outbound agent for selected network zones. It does not replace centralized checks or direct Docker connections. Add a stable `agent` key to a service, health check, certificate check or DNS check only when that probe should run through the matching agent.
+
+Agent identities and their stable keys are stored in PostgreSQL and visible under **Administration → Agents**. Signed one-time tokens allow agents to be provisioned entirely through environment files without an interactive activation step. See [AGENT.md](AGENT.md) for enrollment, assignment, container configuration, rotation and the current capability boundary.
+
 ## Service health checks
 
 Every service URL is checked automatically. The optional `health` block makes that check explicit without coupling Scope to the application or proxy in front of it:

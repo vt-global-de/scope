@@ -51,9 +51,11 @@ jobs:
     timeout-minutes: 30
     env:
       SMOKE_IMAGE: scope-smoke:${{ github.sha }}
+      AGENT_SMOKE_IMAGE: scope-agent-smoke:${{ github.sha }}
       NETWORK: scope-smoke-${{ github.run_id }}-${{ github.run_attempt }}
       POSTGRES_CONTAINER: scope-postgres-${{ github.run_id }}-${{ github.run_attempt }}
       APP_CONTAINER: scope-app-${{ github.run_id }}-${{ github.run_attempt }}
+      AGENT_CONTAINER: scope-agent-${{ github.run_id }}-${{ github.run_attempt }}
       E2E_CONTAINER: scope-e2e-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Check out repository
@@ -65,7 +67,10 @@ jobs:
         uses: docker/setup-buildx-action@v4
 
       - name: Build runtime image
-        run: docker buildx build --platform linux/amd64 --load --tag "$SMOKE_IMAGE" .
+        run: |
+          docker buildx build --platform linux/amd64 --load --tag "$SMOKE_IMAGE" .
+          docker buildx build --platform linux/amd64 --file Dockerfile.agent --load --tag "$AGENT_SMOKE_IMAGE" .
+          docker run --rm --entrypoint node "$AGENT_SMOKE_IMAGE" -e "import('./src/agent.mjs')"
 
       - name: Start Scope and PostgreSQL
         run: |
@@ -93,6 +98,7 @@ jobs:
             --name "$APP_CONTAINER" \
             --network "$NETWORK" \
             -e DATABASE_URL="postgres://scope:scope-test-password@$POSTGRES_CONTAINER:5432/scope" \
+            -e SCOPE_AGENT_ENROLLMENT_SECRET=scope-ci-agent-enrollment-secret-with-48-bytes \
             "$SMOKE_IMAGE"
 
           ready=false
@@ -104,6 +110,35 @@ jobs:
             sleep 1
           done
           test "$ready" = true
+
+      - name: Enroll and connect Scope Agent
+        run: |
+          set -euo pipefail
+          AGENT_TOKEN="$(docker run --rm \
+            -e SCOPE_AGENT_ENROLLMENT_SECRET=scope-ci-agent-enrollment-secret-with-48-bytes \
+            "$SMOKE_IMAGE" node src/agent-token.mjs --name "CI zone" --expires-in 15)"
+          docker run -d \
+            --name "$AGENT_CONTAINER" \
+            --network "$NETWORK" \
+            -e SCOPE_SERVER_URL="http://$APP_CONTAINER:3000" \
+            -e SCOPE_AGENT_KEY=ci-zone \
+            -e SCOPE_AGENT_NAME="CI Zone" \
+            -e SCOPE_AGENT_ENROLLMENT_TOKEN="$AGENT_TOKEN" \
+            -e SCOPE_AGENT_CAPABILITIES=http \
+            -e SCOPE_AGENT_ALLOW_INSECURE=true \
+            "$AGENT_SMOKE_IMAGE"
+
+          enrolled=false
+          for attempt in $(seq 1 30); do
+            if docker logs "$AGENT_CONTAINER" 2>&1 | grep -q "Scope Agent enrolled as"; then
+              enrolled=true
+              break
+            fi
+            sleep 1
+          done
+          test "$enrolled" = true
+          docker exec "$POSTGRES_CONTAINER" psql -U scope -d scope -tAc \
+            "SELECT COUNT(*) FROM agent_identity WHERE agent_key = 'ci-zone' AND active = TRUE AND last_seen_at IS NOT NULL" | grep -qx '1'
 
       - name: Verify runtime contents and metadata
         run: |
@@ -119,6 +154,10 @@ jobs:
             -v /var/run/docker.sock:/var/run/docker.sock \
             aquasec/trivy:0.76.0 \
             image --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL "$SMOKE_IMAGE"
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.76.0 \
+            image --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL "$AGENT_SMOKE_IMAGE"
 
       - name: Run browser smoke tests
         run: |
@@ -139,5 +178,7 @@ jobs:
         if: always()
         run: |
           docker logs "$APP_CONTAINER" || true
-          docker rm -f "$E2E_CONTAINER" "$APP_CONTAINER" "$POSTGRES_CONTAINER" || true
+          docker logs "$AGENT_CONTAINER" || true
+          docker rm -f "$E2E_CONTAINER" "$AGENT_CONTAINER" "$APP_CONTAINER" "$POSTGRES_CONTAINER" || true
           docker network rm "$NETWORK" || true
+          docker image rm -f "$SMOKE_IMAGE" "$AGENT_SMOKE_IMAGE" || true

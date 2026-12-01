@@ -197,6 +197,7 @@
           <section id="admin-view" class="feature-view" hidden>
             <nav id="admin-tabs" class="admin-tabs" aria-label="Administration sections">
               <button type="button" data-admin-tab="users" aria-current="page" data-i18n="userManagement" hidden>User management</button>
+              <button type="button" data-admin-tab="agents" data-i18n="agents" hidden>Agents</button>
               <button type="button" data-admin-tab="audit" data-i18n="auditLog" hidden>Audit log</button>
             </nav>
             <p id="admin-status" class="settings-status" aria-live="polite"></p>
@@ -212,6 +213,27 @@
                   <button id="settings-create-user" type="button" data-i18n="createUser">Create user</button>
                 </div>
                 <div id="settings-users" class="settings-users"></div>
+              </section>
+            </div>
+
+            <div id="admin-agents-pane" class="admin-pane" hidden>
+              <section class="settings-section">
+                <div><h3 data-i18n="agents">Agents</h3><p data-i18n="agentsDescription">Enroll optional outbound agents for selected network zones.</p></div>
+                <div class="settings-fields agent-enrollment-form">
+                  <input id="agent-enrollment-name" autocomplete="off" placeholder="Agent name" data-i18n-placeholder="agentName">
+                  <select id="agent-enrollment-expiry" aria-label="Enrollment validity" data-i18n-aria-label="enrollmentValidity">
+                    <option value="15" data-i18n="fifteenMinutes">15 minutes</option>
+                    <option value="60" data-i18n="oneHour">1 hour</option>
+                    <option value="1440" data-i18n="oneDay">1 day</option>
+                  </select>
+                  <button id="agent-enrollment-create" type="button" data-i18n="createEnrollment">Create enrollment</button>
+                </div>
+                <div id="agent-secret" class="agent-secret" hidden>
+                  <div><strong data-i18n="oneTimeCredential">One-time credential</strong><small data-i18n="oneTimeCredentialHint">Copy this value now. Scope stores only its hash.</small></div>
+                  <code id="agent-secret-value"></code>
+                  <button id="agent-secret-copy" type="button" data-i18n="copy">Copy</button>
+                </div>
+                <div id="admin-agents-list" class="settings-users"></div>
               </section>
             </div>
 
@@ -270,6 +292,45 @@
               <section id="service-inbox-providers-view" class="service-inbox-view service-inbox-providers-view" role="tabpanel" hidden>
                 <div id="service-inbox-providers" class="service-inbox-providers" aria-label="Discovery provider status" data-i18n-aria-label="discoveryProviderStatus" aria-live="polite"></div>
               </section>
+            </div>
+          </dialog>
+
+          <dialog id="agent-details-dialog" class="agent-details-dialog">
+            <div class="agent-details-shell">
+              <header>
+                <div>
+                  <p data-i18n="agentTrafficKicker">Agent perspective</p>
+                  <h2 id="agent-details-title" data-i18n="agentTrafficDetails">Traffic and assigned checks</h2>
+                  <small id="agent-details-description" data-i18n="agentTrafficDescription">These targets are checked from this agent's network point of view.</small>
+                </div>
+                <button id="agent-details-close" type="button" aria-label="Close agent details" data-i18n-aria-label="closeAgentDetails">×</button>
+              </header>
+              <div id="agent-details-facts" class="agent-assignment-facts"></div>
+              <div class="agent-details-toolbar">
+                <div id="agent-details-filters" class="proposal-filters" role="group" aria-label="Check status" data-i18n-aria-label="checkStatus">
+                  <button type="button" data-agent-filter="problems" aria-pressed="false"><span data-i18n="agentFilterProblems">Problems</span><output>0</output></button>
+                  <button type="button" data-agent-filter="pending" aria-pressed="false"><span data-i18n="agentFilterPending">Pending</span><output>0</output></button>
+                  <button type="button" data-agent-filter="healthy" aria-pressed="false"><span data-i18n="agentFilterHealthy">Healthy</span><output>0</output></button>
+                  <button type="button" data-agent-filter="all" aria-pressed="true"><span data-i18n="agentFilterAll">All</span><output>0</output></button>
+                </div>
+                <input id="agent-details-search" type="search" autocomplete="off" placeholder="Search assigned checks" data-i18n-placeholder="searchAgentChecks">
+              </div>
+              <div id="agent-details-content" class="agent-details-content" aria-live="polite"></div>
+            </div>
+          </dialog>
+
+          <dialog id="target-details-dialog" class="target-details-dialog">
+            <div class="target-details-shell">
+              <header>
+                <div>
+                  <p id="target-details-kicker" data-i18n="targetDetailsKicker">Operational context</p>
+                  <h2 id="target-details-title" data-i18n="targetDetails">Target details</h2>
+                  <small id="target-details-description"></small>
+                </div>
+                <button id="target-details-close" type="button" aria-label="Close target details" data-i18n-aria-label="closeTargetDetails">×</button>
+              </header>
+              <div id="target-details-summary" class="target-details-summary"></div>
+              <div id="target-details-content" class="target-details-content"></div>
             </div>
           </dialog>
 

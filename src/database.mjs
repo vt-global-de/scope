@@ -2,6 +2,24 @@ import postgres from "postgres";
 import { createHash } from "node:crypto";
 import { runMigrations } from "./migrations.mjs";
 
+function mapAgent(row) {
+  return {
+    id: String(row.id),
+    name: row.name,
+    key: row.agent_key ?? null,
+    active: row.active,
+    protocolVersion: row.protocol_version,
+    capabilities: Array.isArray(row.capabilities) ? row.capabilities : [],
+    metadata: row.metadata && typeof row.metadata === "object" ? row.metadata : {},
+    enrolledAt: row.enrolled_at.toISOString(),
+    credentialRotatedAt: row.credential_rotated_at.toISOString(),
+    rotationRequestedAt: row.rotation_requested_at?.toISOString() ?? null,
+    rotationStagedAt: row.rotation_staged_at?.toISOString() ?? null,
+    lastSeenAt: row.last_seen_at?.toISOString() ?? null,
+    revokedAt: row.revoked_at?.toISOString() ?? null
+  };
+}
+
 function disabledDatabase() {
   return {
     enabled: false,
@@ -38,6 +56,18 @@ function disabledDatabase() {
     async clearLoginAttempt() {},
     async recordAudit() {},
     async auditHistory() { return []; },
+    async createAgentEnrollment() { throw new Error("Scope Agents require PostgreSQL."); },
+    async consumeAgentEnrollment() { return null; },
+    async findAgentByCredential() { return null; },
+    async recordAgentHeartbeat() { return null; },
+    async recordAgentCheckResults() {},
+    async listAgentCheckResults() { return []; },
+    async listAgents() { return []; },
+    async requestAgentCredentialRotation() { return null; },
+    async stageAgentCredentialRotation() { return null; },
+    async confirmAgentCredentialRotation() { return null; },
+    async revokeAgent() { return false; },
+    async deleteAgent() { return false; },
     async currentTargetStatuses() { return {}; },
     async enqueueNotification() { return false; },
     async pendingNotifications() { return []; },
@@ -501,6 +531,131 @@ export function createDatabase(databaseUrl = process.env.DATABASE_URL) {
         targetId: row.target_id, detail: row.detail, remoteAddress: row.remote_address,
         occurredAt: row.occurred_at.toISOString()
       }));
+    },
+    async createAgentEnrollment({ tokenHash, name, expiresAt, createdBy }) {
+      await sql`DELETE FROM agent_enrollment WHERE expires_at < NOW()`;
+      await sql`
+        INSERT INTO agent_enrollment (token_hash, name, expires_at, created_by)
+        VALUES (${tokenHash}, ${name}, ${expiresAt}, ${createdBy})
+      `;
+    },
+    async consumeAgentEnrollment({
+      tokenHash, agentId, agentKey, credentialHash, protocolVersion, capabilities, metadata, now, provisionedEnrollment
+    }) {
+      return sql.begin(async (transaction) => {
+        if (provisionedEnrollment) {
+          await transaction`
+            INSERT INTO agent_enrollment (token_hash, name, expires_at, created_by)
+            VALUES (${tokenHash}, ${provisionedEnrollment.name}, ${provisionedEnrollment.expiresAt}, 'provisioning-token')
+            ON CONFLICT (token_hash) DO NOTHING
+          `;
+        }
+        const [enrollment] = await transaction`
+          SELECT name FROM agent_enrollment
+          WHERE token_hash = ${tokenHash} AND used_at IS NULL AND expires_at > ${now}
+          FOR UPDATE
+        `;
+        if (!enrollment) return null;
+        await transaction`UPDATE agent_enrollment SET used_at = ${now} WHERE token_hash = ${tokenHash}`;
+        const [row] = await transaction`
+          INSERT INTO agent_identity (id, name, agent_key, credential_hash, protocol_version, capabilities, metadata, last_seen_at)
+          VALUES (${agentId}, ${enrollment.name}, ${agentKey}, ${credentialHash}, ${protocolVersion}, ${sql.json(capabilities)}, ${sql.json(metadata)}, ${now})
+          RETURNING *
+        `;
+        return mapAgent(row);
+      });
+    },
+    async findAgentByCredential(agentId, credentialHash) {
+      const [row] = await sql`
+        SELECT * FROM agent_identity
+        WHERE id = ${agentId} AND credential_hash = ${credentialHash} AND active = TRUE
+      `;
+      return row ? mapAgent(row) : null;
+    },
+    async recordAgentHeartbeat({ agentId, agentKey, name, protocolVersion, capabilities, metadata, observedAt }) {
+      const [row] = await sql`
+        UPDATE agent_identity SET name = ${name}, protocol_version = ${protocolVersion}, capabilities = ${sql.json(capabilities)},
+          metadata = ${sql.json(metadata)}, last_seen_at = ${observedAt},
+          agent_key = COALESCE(agent_key, ${agentKey})
+        WHERE id = ${agentId} AND active = TRUE
+          AND (agent_key IS NULL OR agent_key = ${agentKey})
+        RETURNING *
+      `;
+      return row ? mapAgent(row) : null;
+    },
+    async recordAgentCheckResults(agentId, results) {
+      if (!results.length) return;
+      await sql.begin(async (transaction) => {
+        for (const result of results) {
+          await transaction`
+            INSERT INTO agent_check_result (agent_id, task_id, task_type, result, observed_at, received_at)
+            VALUES (${agentId}, ${result.id}, ${result.type}, ${sql.json(result.payload)}, ${result.observedAt}, NOW())
+            ON CONFLICT (agent_id, task_id) DO UPDATE SET
+              task_type = EXCLUDED.task_type, result = EXCLUDED.result,
+              observed_at = EXCLUDED.observed_at, received_at = NOW()
+          `;
+        }
+      });
+    },
+    async listAgentCheckResults() {
+      const rows = await sql`
+        SELECT r.task_id, r.task_type, r.result, r.observed_at, r.received_at,
+          a.agent_key, a.active, a.last_seen_at
+        FROM agent_identity a
+        LEFT JOIN agent_check_result r ON r.agent_id = a.id
+        WHERE a.agent_key IS NOT NULL
+      `;
+      return rows.map((row) => ({
+        taskId: row.task_id, taskType: row.task_type, result: row.result,
+        observedAt: row.observed_at?.toISOString() ?? null, receivedAt: row.received_at?.toISOString() ?? null,
+        agentKey: row.agent_key, active: row.active,
+        lastSeenAt: row.last_seen_at?.toISOString() ?? null
+      }));
+    },
+    async listAgents() {
+      const rows = await sql`SELECT * FROM agent_identity ORDER BY name, enrolled_at`;
+      return rows.map(mapAgent);
+    },
+    async requestAgentCredentialRotation(agentId) {
+      const [row] = await sql`
+        UPDATE agent_identity SET rotation_requested_at = NOW(), pending_credential_hash = NULL,
+          rotation_staged_at = NULL
+        WHERE id = ${agentId} AND active = TRUE RETURNING *
+      `;
+      return row ? mapAgent(row) : null;
+    },
+    async stageAgentCredentialRotation(agentId, credentialHash) {
+      const [row] = await sql`
+        UPDATE agent_identity SET pending_credential_hash = ${credentialHash}, rotation_staged_at = NOW()
+        WHERE id = ${agentId} AND active = TRUE AND rotation_requested_at IS NOT NULL RETURNING *
+      `;
+      return row ? mapAgent(row) : null;
+    },
+    async confirmAgentCredentialRotation(agentId, credentialHash) {
+      const [promoted] = await sql`
+        UPDATE agent_identity SET credential_hash = pending_credential_hash, pending_credential_hash = NULL,
+          credential_rotated_at = NOW(), rotation_requested_at = NULL, rotation_staged_at = NULL
+        WHERE id = ${agentId} AND active = TRUE AND pending_credential_hash = ${credentialHash}
+        RETURNING *
+      `;
+      if (promoted) return mapAgent(promoted);
+      const [current] = await sql`
+        SELECT * FROM agent_identity
+        WHERE id = ${agentId} AND active = TRUE AND credential_hash = ${credentialHash}
+          AND pending_credential_hash IS NULL
+      `;
+      return current ? mapAgent(current) : null;
+    },
+    async revokeAgent(agentId) {
+      const rows = await sql`
+        UPDATE agent_identity SET active = FALSE, revoked_at = NOW()
+        WHERE id = ${agentId} AND active = TRUE RETURNING id
+      `;
+      return rows.length > 0;
+    },
+    async deleteAgent(agentId) {
+      const rows = await sql`DELETE FROM agent_identity WHERE id = ${agentId} AND active = FALSE RETURNING id`;
+      return rows.length > 0;
     },
     async currentTargetStatuses(targetType, targetIds = []) {
       if (!targetIds.length) return {};

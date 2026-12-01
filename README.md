@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Release 1.1.1" src="https://img.shields.io/badge/release-1.1.1-40c4cf?style=flat-square">
+  <img alt="Release 1.2.0" src="https://img.shields.io/badge/release-1.2.0-40c4cf?style=flat-square">
   <img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7658b5?style=flat-square">
   <img alt="YAML inventory" src="https://img.shields.io/badge/inventory-YAML-cb8f2e?style=flat-square">
   <img alt="Docker amd64 and arm64" src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ed?style=flat-square">
@@ -93,7 +93,7 @@ docker compose ps
 docker compose logs -f scope
 ```
 
-The example stack uses the immutable `ghcr.io/vt-global-de/scope:1.1.1` image. Build the image locally only when developing Scope itself:
+The example stack uses the immutable `ghcr.io/vt-global-de/scope:1.2.0` image. Build the image locally only when developing Scope itself:
 
 ```sh
 docker build -t scope:local .
@@ -183,7 +183,7 @@ flowchart TB
     subgraph v1[Scope 1.x · See and reach]
       direction LR
       v10["1.0<br/>Foundation<br/>SHIPPED"] --> v11["1.1<br/>Discovery<br/>SHIPPED"]
-      v11 --> v111["1.1.1<br/>Stability<br/>SHIPPED"] --> v12["1.2<br/>Secure reach<br/>FOLLOWS"]
+      v11 --> v111["1.1.1<br/>Stability<br/>SHIPPED"] --> v12["1.2<br/>Secure reach<br/>SHIPPED"]
       v12 --> v13["1.3<br/>Identity & access<br/>PLANNED"] --> v14["1.4<br/>Alerting & operations<br/>PLANNED"]
     end
     subgraph v2[Scope 2.x · Understand and respond]
@@ -205,7 +205,7 @@ flowchart TB
 | **1.0 · Shipped** | Operational foundation | Inventory v1, monitoring, remote sessions, history, notifications and metrics. |
 | **1.1 · Shipped** | Discovery | Provider-neutral discovery, a config-driven Service Inbox and guided connection troubleshooting. |
 | **1.1.1 · Shipped** | Stability and efficiency | Responsive smartphone/tablet operation, informative Discord pushes, shared DNS caching, coalesced probes and demand-driven refreshes. |
-| **1.2 · Follows** | Secure reach | Optional outbound-only Scope Agent, multi-zone checks and least-privilege enrollment while agentless operation remains fully supported. |
+| **1.2 · Shipped** | Secure reach | Optional outbound-only Scope Agent, multi-zone checks and least-privilege enrollment while agentless operation remains fully supported. |
 | **1.3 · Planned** | Identity and access | OIDC, LDAP, local MFA, granular permissions, session controls and external group mapping. |
 | **1.4 · Planned** | Alerting and operations | Alert routing, webhooks, cooldowns, escalation, digests, Grafana assets and operational diagnostics. |
 | **2.0 · Direction** | Infrastructure intelligence | Typed topology, explainable incident correlation, blast radius, symptom suppression, runbooks and evidence-backed troubleshooting paths. |
@@ -218,6 +218,7 @@ The roadmap communicates direction, not release dates. Its published items descr
 ## Documentation
 
 - [Configuration](docs/CONFIGURATION.md) — inventory contract and validation
+- [Scope Agent](docs/AGENT.md) — optional outbound enrollment, identity lifecycle and explicitly assigned multi-zone checks
 - [Upgrade, backup and recovery](docs/UPGRADE.md) — migrations and rollback procedure
 - [Security policy](SECURITY.md) — supported versions and private reporting
 - [Contributing](CONTRIBUTING.md) — development and contribution workflow

@@ -66,10 +66,19 @@ export function createDnsChecker(getChecks, options = {}) {
   return async function getDnsStatuses() {
     const checks = await getChecks();
     const nextSignature = JSON.stringify(checks);
-    if (cache && signature === nextSignature && Date.now() - cachedAt < ttlMs) return cache;
+    const effectiveTtlMs = checks.some((check) => check.agent) ? Math.min(ttlMs, 5000) : ttlMs;
+    if (cache && signature === nextSignature && Date.now() - cachedAt < effectiveTtlMs) return cache;
     if (pending && signature === nextSignature) return pending;
     signature = nextSignature;
-    const current = mapWithConcurrency(checks, options.concurrency ?? 8, (check) => checkDns(check, options));
+    const current = mapWithConcurrency(checks, options.concurrency ?? 8, async (check) => {
+      const result = check.agent && options.agentResult
+        ? await options.agentResult(check.agent, `dns:${check.id}`, Math.max(180_000, ttlMs * 2))
+        : await checkDns(check, options);
+      return {
+        id: check.id, name: check.name, environment: check.environment, hostname: check.hostname,
+        type: check.type ?? "A", owner: check.owner, answers: result.answers ?? [], ...result
+      };
+    });
     pending = current;
     try {
       const result = await current;

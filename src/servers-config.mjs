@@ -23,6 +23,7 @@ export function toMonitoringConfig(config) {
       tags: server.tags,
       favorite: server.favorite,
       scope: server.scope,
+      agent: server.agent,
       enabled: sectionEnabled(server, server.monitoring),
       connection: server.monitoring.connection,
       ...(server.remote && sectionEnabled(server, server.remote) ? { "remote-connection": server.id } : {}),
@@ -71,13 +72,16 @@ export function validateServersConfig(config) {
     if (!server || typeof server !== "object" || Array.isArray(server)) throw new Error(`${path} muss ein Objekt sein.`);
     const unknownKey = Object.keys(server).find((key) => ![
       "id", "name", "description", "environment", "groupId", "groupName", "category", "categoryId", "categoryCollapsed", "categoryLayout",
-      "tags", "favorite", "scope", "enabled", "monitoring", "remote", "certificates", "dns"
+      "tags", "favorite", "scope", "enabled", "monitoring", "remote", "certificates", "dns", "agent"
     ].includes(key));
     if (unknownKey) throw new Error(`${path}.${unknownKey} ist unbekannt.`);
     if (!isNonEmptyString(server.id) || !/^[a-z0-9][a-z0-9_-]*$/.test(server.id)) throw new Error(`${path}.id ist ungültig.`);
     if (ids.has(server.id)) throw new Error(`${path}.id ist doppelt vergeben.`);
     ids.add(server.id);
     if (!isNonEmptyString(server.name)) throw new Error(`${path}.name muss gesetzt sein.`);
+    if (server.agent !== undefined && (!isNonEmptyString(server.agent) || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(server.agent))) {
+      throw new Error(`${path}.agent ist ungültig.`);
+    }
     if (server.favorite !== undefined && typeof server.favorite !== "boolean") throw new Error(`${path}.favorite muss true oder false sein.`);
     if (server.scope !== undefined && !["include", "ignore"].includes(server.scope)) {
       throw new Error(`${path}.scope muss include oder ignore sein.`);

@@ -134,6 +134,53 @@ export const migrations = [
       await sql`ALTER TABLE discovery_proposal ADD CONSTRAINT discovery_proposal_state_check
         CHECK (state IN ('pending', 'accepted', 'rejected'))`;
     }
+  },
+  {
+    version: 6,
+    name: "agent-identities",
+    async up(sql) {
+      await sql`CREATE TABLE IF NOT EXISTS agent_enrollment (
+        token_hash TEXT PRIMARY KEY, name TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT 'system',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), expires_at TIMESTAMPTZ NOT NULL,
+        used_at TIMESTAMPTZ
+      )`;
+      await sql`CREATE INDEX IF NOT EXISTS agent_enrollment_expires_at_idx ON agent_enrollment (expires_at)`;
+      await sql`CREATE TABLE IF NOT EXISTS agent_identity (
+        id UUID PRIMARY KEY, name TEXT NOT NULL, credential_hash TEXT NOT NULL,
+        active BOOLEAN NOT NULL DEFAULT TRUE, protocol_version INTEGER NOT NULL,
+        capabilities JSONB NOT NULL DEFAULT '[]'::jsonb, metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+        enrolled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), credential_rotated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_seen_at TIMESTAMPTZ, revoked_at TIMESTAMPTZ
+      )`;
+      await sql`CREATE INDEX IF NOT EXISTS agent_identity_active_seen_idx ON agent_identity (active, last_seen_at DESC)`;
+    }
+  },
+  {
+    version: 7,
+    name: "agent-credential-rotation",
+    async up(sql) {
+      await sql`ALTER TABLE agent_identity ADD COLUMN IF NOT EXISTS pending_credential_hash TEXT`;
+      await sql`ALTER TABLE agent_identity ADD COLUMN IF NOT EXISTS rotation_requested_at TIMESTAMPTZ`;
+      await sql`ALTER TABLE agent_identity ADD COLUMN IF NOT EXISTS rotation_staged_at TIMESTAMPTZ`;
+    }
+  },
+  {
+    version: 8,
+    name: "agent-check-execution",
+    async up(sql) {
+      await sql`ALTER TABLE agent_identity ADD COLUMN IF NOT EXISTS agent_key TEXT`;
+      await sql`CREATE UNIQUE INDEX IF NOT EXISTS agent_identity_agent_key_idx
+        ON agent_identity (agent_key) WHERE agent_key IS NOT NULL`;
+      await sql`CREATE TABLE IF NOT EXISTS agent_check_result (
+        agent_id UUID NOT NULL REFERENCES agent_identity(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL, task_type TEXT NOT NULL,
+        result JSONB NOT NULL, observed_at TIMESTAMPTZ NOT NULL,
+        received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (agent_id, task_id)
+      )`;
+      await sql`CREATE INDEX IF NOT EXISTS agent_check_result_received_idx
+        ON agent_check_result (received_at DESC)`;
+    }
   }
 ];
 

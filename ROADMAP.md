@@ -46,7 +46,7 @@ Goal: harden the 1.1 release for everyday use before the next feature milestone.
 
 This patch keeps **inventory schema version 1**, requires no database migration and introduces no new mandatory configuration. Existing cache variables remain optional tuning controls; updated defaults favor lower background traffic.
 
-## 1.2 — Secure reach · Next
+## 1.2 — Secure reach · Shipped
 
 Goal: optionally collect useful operational signals across network zones without broadly exposing management APIs.
 
@@ -54,7 +54,7 @@ Goal: optionally collect useful operational signals across network zones without
 - Preserve the current agentless server checks, direct Docker socket and Docker TLS connections as fully supported operating modes.
 - Allow direct and agent-assisted targets in the same installation so each network zone can use the simplest suitable connection model.
 - Collect HTTP, TCP, DNS and TLS results from explicitly selected points of view.
-- Collect optional host, Docker and selected system-service signals under capability-based least privilege.
+- Collect Docker host and container signals through explicitly configured read-only API access, and check selected system services through HTTP or TCP under capability-based least privilege.
 - Enroll agents with a one-time credential, then support identity rotation, revocation, protocol-version negotiation and audit events.
 - Distinguish an unavailable agent from an unavailable monitored target and buffer a bounded amount of data during short disconnects.
 - Do not add arbitrary shell execution, automatic remediation or mandatory remote-session tunneling to the first agent release.

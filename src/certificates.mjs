@@ -80,11 +80,20 @@ export function createCertificateChecker(getCertificates, options = {}) {
   return async function getCertificateStatuses() {
     const certificates = await getCertificates();
     const nextSignature = JSON.stringify(certificates);
-    if (cache && signature === nextSignature && Date.now() - cachedAt < ttlMs) return cache;
+    const effectiveTtlMs = certificates.some((certificate) => certificate.agent) ? Math.min(ttlMs, 5000) : ttlMs;
+    if (cache && signature === nextSignature && Date.now() - cachedAt < effectiveTtlMs) return cache;
     if (pending && signature === nextSignature) return pending;
     signature = nextSignature;
-    const current = mapWithConcurrency(certificates, options.concurrency ?? 8,
-      (certificate) => checkCertificate(certificate, options));
+    const current = mapWithConcurrency(certificates, options.concurrency ?? 8, async (certificate) => {
+      const result = certificate.agent && options.agentResult
+        ? await options.agentResult(certificate.agent, `certificate:${certificate.id}`, Math.max(180_000, ttlMs * 2))
+        : await checkCertificate(certificate, options);
+      return {
+        id: certificate.id, name: certificate.name, environment: certificate.environment,
+        hostname: certificate.hostname, port: Number(certificate.port ?? 443), owner: certificate.owner,
+        ...result
+      };
+    });
     pending = current;
     try {
       const result = await current;

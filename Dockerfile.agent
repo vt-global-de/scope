@@ -1,0 +1,29 @@
+ARG ALPINE_VERSION=3.24
+
+FROM node:24-alpine${ALPINE_VERSION} AS node-runtime
+
+FROM alpine:${ALPINE_VERSION}
+
+ENV NODE_ENV=production \
+    SCOPE_AGENT_IDENTITY_FILE=/var/lib/scope-agent/identity.json
+
+WORKDIR /app
+
+# Require the Alpine OpenSSL security fix even when the base image is older.
+RUN apk add --no-cache libstdc++ 'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2' \
+    && addgroup -g 1000 scope-agent \
+    && adduser -u 1000 -G scope-agent -s /sbin/nologin -D scope-agent \
+    && mkdir -p /var/lib/scope-agent \
+    && chown scope-agent:scope-agent /var/lib/scope-agent
+
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --chown=scope-agent:scope-agent package.json ./
+COPY --chown=scope-agent:scope-agent \
+    src/agent.mjs src/agents.mjs src/agent-checks.mjs src/monitoring.mjs \
+    src/monitoring-config.mjs src/check-runner.mjs ./src/
+
+USER scope-agent
+
+VOLUME ["/var/lib/scope-agent"]
+
+CMD ["node", "src/agent.mjs"]

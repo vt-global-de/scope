@@ -25,6 +25,12 @@ Scope 1.1.0 keeps inventory schema version 1 and does not require Discovery to b
 
 Scope 1.1.1 is a compatible stability release. It keeps inventory schema version 1, adds no database migration and introduces no mandatory configuration. Existing cache environment variables remain optional; the updated defaults reduce background DNS and provider traffic.
 
+### From 1.1.1 to 1.2.0
+
+Scope 1.2.0 adds database migrations 6 through 8 for optional agent identities, one-time enrollments, coordinated credential rotation and bounded check results. The migrations are applied automatically during startup and do not change inventory schema version 1. Deployments that do not run an agent require no additional configuration.
+
+Agents first deployed from a 1.2 pre-release build need a stable `SCOPE_AGENT_KEY` before agent-assisted checks are assigned. Their stored identity remains valid: the next authenticated heartbeat binds the key without re-enrollment. Inventory targets without `agent` continue to use their existing direct checks.
+
 Never roll an older Scope image back against a database that has already been migrated unless the release notes explicitly permit it. Restore the pre-upgrade database dump for a full rollback.
 
 ## Restore

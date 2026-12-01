@@ -1,6 +1,6 @@
 services:
   scope:
-    image: ${SCOPE_IMAGE:-ghcr.io/vt-global-de/scope:1.1.1}
+    image: ${SCOPE_IMAGE:-ghcr.io/vt-global-de/scope:1.2.0}
     container_name: scope
     restart: unless-stopped
     depends_on:
@@ -21,6 +21,9 @@ services:
       DATABASE_URL: postgres://scope:${SCOPE_DB_PASSWORD:?set SCOPE_DB_PASSWORD}@postgres:5432/scope
       DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-10}
       AUTH_SESSION_TTL_MS: ${AUTH_SESSION_TTL_MS:-43200000}
+      SCOPE_AGENT_ENROLLMENT_SECRET: ${SCOPE_AGENT_ENROLLMENT_SECRET:-}
+      SCOPE_AGENT_OFFLINE_AFTER_MS: ${SCOPE_AGENT_OFFLINE_AFTER_MS:-90000}
+      SCOPE_AGENT_RESULT_MAX_AGE_MS: ${SCOPE_AGENT_RESULT_MAX_AGE_MS:-180000}
       ICON_BASE_URL: ${ICON_BASE_URL:-https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons}
       PROMETHEUS_METRICS_ENABLED: ${PROMETHEUS_METRICS_ENABLED:-false}
       METRICS_BEARER_TOKEN: ${METRICS_BEARER_TOKEN:-}

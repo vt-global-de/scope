@@ -11,6 +11,11 @@ test("loads the Scope overview and primary navigation", async ({ page }) => {
   await expect(page.locator("#theme-toggle .theme-icon")).toHaveCount(2);
   await page.locator("#dashboard-nav-link").click();
   await expect(page.locator(".card .arrow")).toHaveCount(0);
+  await expect(page.locator(".service-card-utilities .target-info-button").first()).toBeVisible();
+  await page.locator(".service-card-utilities .target-info-button").first().click();
+  await expect(page.locator("#target-details-dialog")).toBeVisible();
+  await expect(page.locator("#target-details-content .target-check-row")).toHaveCount(1);
+  await page.locator("#target-details-close").click();
   await expect(page.locator("#service-inbox-button")).toBeVisible();
   await page.locator("#service-inbox-button").click();
   await expect(page.locator("#service-inbox-dialog")).toBeVisible();
@@ -196,36 +201,38 @@ test("keeps card utilities separated and only divides stacked server statistics"
           <a class="card">
             <span class="card-top">
               <span class="icon">SC</span>
-              <span class="card-top-meta">
-                <span class="scope-badge scope-badge-ignored">⊘</span>
-                <span class="card-state"><i class="status-indicator"></i></span>
-              </span>
+              <span class="card-top-meta"><span class="card-state"><i class="status-indicator"></i></span></span>
             </span>
             <span class="card-content"><strong>A deliberately long service name</strong></span>
-            <span class="embedded-health"><span class="embedded-check"><i class="status-indicator"></i><strong>TLS</strong><small>90 days</small></span></span>
           </a>
-          <button class="favorite-button">★</button>
+          <div class="service-card-utilities">
+            <button class="target-info-button">i</button>
+            <button class="favorite-button">★</button>
+          </div>
         </div>
         <div class="card-layout-controls" style="display:block;height:60px"></div>`;
       document.body.append(service);
       await new Promise((resolve) => requestAnimationFrame(resolve));
-      const favorite = service.querySelector(".favorite-button").getBoundingClientRect();
-      const scope = service.querySelector(".scope-badge").getBoundingClientRect();
-      const state = service.querySelector(".card-state").getBoundingClientRect();
+      const utilities = [
+        service.querySelector(".card-state"),
+        ...service.querySelectorAll(".service-card-utilities > *")
+      ].map((element) => element.getBoundingClientRect());
       const bounds = service.querySelector(".service-card-surface").getBoundingClientRect();
       output.push({
         name,
-        serviceOverlap: overlaps(favorite, scope) || overlaps(favorite, state),
-        serviceOverflow: favorite.left < bounds.left || favorite.right > bounds.right
+        serviceOverlap: utilities.some((left, index) => utilities.slice(index + 1).some((right) => overlaps(left, right))),
+        serviceOverflow: utilities.some((item) => item.left < bounds.left || item.right > bounds.right)
       });
       service.remove();
     }
 
     for (const { width, cardWidth } of [
-      { width: 300, cardWidth: "small" },
-      { width: 700, cardWidth: "medium" },
+      { width: 260, cardWidth: "xsmall" },
+      { width: 340, cardWidth: "small" },
+      { width: 520, cardWidth: "medium" },
+      { width: 760, cardWidth: "large" },
       { width: 1100, cardWidth: "medium" },
-      { width: 1100, cardWidth: "large" }
+      { width: 1100, cardWidth: "full" }
     ]) {
       const server = document.createElement("div");
       server.className = "layout-card-shell monitoring-card-shell";
@@ -236,33 +243,53 @@ test("keeps card utilities separated and only divides stacked server statistics"
           <div class="monitoring-card-header">
             <div><h3>A deliberately long server name</h3></div>
             <div class="remote-card-meta">
-              <span class="scope-badge scope-badge-ignored">⊘</span>
-              <span class="server-status server-monitoring-state" data-status="up"><i class="status-indicator"></i><span>Docker/TLS</span></span>
+              <span class="target-summary-state" data-status="up"><i class="status-indicator"></i></span>
+              <button class="target-info-button" data-status="down">i</button>
               <button class="favorite-button">★</button>
             </div>
           </div>
           <section class="monitoring-stat-section"><h4>Host stats</h4></section>
           <section class="monitoring-stat-section"><h4>Docker stats</h4></section>
+          <div class="monitoring-card-secondary">
+            <div class="server-actions">
+              <button class="server-remote-button"><i class="status-indicator"></i><span>Open SSH session</span></button>
+            </div>
+          </div>
         </article>`;
       document.body.append(server);
       await new Promise((resolve) => requestAnimationFrame(resolve));
       const utilities = [...server.querySelector(".remote-card-meta").children].map((element) => element.getBoundingClientRect());
       const bounds = server.getBoundingClientRect();
+      const secondaryBounds = server.querySelector(".monitoring-card-secondary").getBoundingClientRect();
+      const actionBounds = server.querySelector(".server-remote-button").getBoundingClientRect();
+      const lastStatBounds = server.querySelectorAll(".monitoring-stat-section")[1].getBoundingClientRect();
       const dockerStats = getComputedStyle(server.querySelectorAll(".monitoring-stat-section")[1]);
       const upReference = document.createElement("i");
       upReference.className = "legend-dot up";
-      document.body.append(upReference);
+      const downReference = document.createElement("i");
+      downReference.className = "legend-dot down";
+      document.body.append(upReference, downReference);
       output.push({
         name: `server-${width}-${cardWidth}`,
         serverOverlap: utilities.some((left, index) => utilities.slice(index + 1).some((right) => overlaps(left, right))),
         serverOverflow: utilities.some((item) => item.left < bounds.left || item.right > bounds.right),
+        actionOverflow: actionBounds.left < bounds.left || actionBounds.right > bounds.right || actionBounds.bottom > bounds.bottom,
+        actionWidth: actionBounds.width,
+        actionRight: actionBounds.right,
+        actionTop: actionBounds.top,
+        lastStatBottom: lastStatBounds.bottom,
+        secondaryRight: secondaryBounds.right,
+        secondaryWidth: secondaryBounds.width,
         serverTitleWidth: server.querySelector("h3").getBoundingClientRect().width,
-        nestedStatusColor: getComputedStyle(server.querySelector(".server-status .status-indicator")).backgroundColor,
+        nestedStatusColor: getComputedStyle(server.querySelector(".target-summary-state .status-indicator")).backgroundColor,
         expectedUpColor: getComputedStyle(upReference).backgroundColor,
+        problemInfoColor: getComputedStyle(server.querySelector(".target-info-button")).color,
+        expectedDownColor: getComputedStyle(downReference).backgroundColor,
         dividerTop: dockerStats.borderTopWidth,
         dividerLeft: dockerStats.borderLeftWidth
       });
       upReference.remove();
+      downReference.remove();
       server.remove();
     }
     return output;
@@ -275,13 +302,22 @@ test("keeps card utilities separated and only divides stacked server statistics"
   for (const size of result.filter((item) => item.name.startsWith("server-"))) {
     expect(size.serverOverlap, size.name).toBe(false);
     expect(size.serverOverflow, size.name).toBe(false);
+    expect(size.actionOverflow, size.name).toBe(false);
+    expect(size.actionTop - size.lastStatBottom, size.name).toBeGreaterThanOrEqual(8);
+    if (Number(size.name.split("-")[1]) < 560) {
+      expect(Math.abs(size.actionWidth - size.secondaryWidth), size.name).toBeLessThanOrEqual(2);
+    } else {
+      expect(size.actionWidth, size.name).toBeLessThanOrEqual(size.secondaryWidth + 1);
+      expect(Math.abs(size.actionRight - size.secondaryRight), size.name).toBeLessThanOrEqual(2);
+    }
     expect(size.serverTitleWidth, size.name).toBeGreaterThan(80);
     expect(size.nestedStatusColor, size.name).toBe(size.expectedUpColor);
+    expect(size.problemInfoColor, size.name).toBe(size.expectedDownColor);
   }
-  expect(result.find((item) => item.name === "server-700-medium").dividerTop).not.toBe("0px");
+  expect(result.find((item) => item.name === "server-760-large").dividerTop).not.toBe("0px");
   expect(result.find((item) => item.name === "server-1100-medium").dividerTop).not.toBe("0px");
-  expect(result.find((item) => item.name === "server-1100-large").dividerTop).toBe("0px");
-  expect(result.find((item) => item.name === "server-1100-large").dividerLeft).toBe("0px");
+  expect(result.find((item) => item.name === "server-1100-full").dividerTop).toBe("0px");
+  expect(result.find((item) => item.name === "server-1100-full").dividerLeft).toBe("0px");
 });
 
 test("exposes healthy liveness and readiness endpoints", async ({ request }) => {

@@ -10,10 +10,10 @@ const isNonEmptyString = (value) => typeof value === "string" && value.trim().le
 const serviceGroups = (inventory) => inventory.menu.services?.groups ?? [];
 const serverGroups = (inventory) => inventory.menu.server?.groups ?? [];
 const serviceDefaultKeys = [
-  "type", "description", "icon", "tags", "favorite", "scope", "depends-on", "certificates", "dns", "health"
+  "type", "description", "icon", "tags", "favorite", "scope", "depends-on", "certificates", "dns", "health", "agent"
 ];
 const serverDefaultKeys = [
-  "description", "tags", "favorite", "scope", "enabled", "monitoring", "remote", "certificates", "dns"
+  "description", "tags", "favorite", "scope", "enabled", "monitoring", "remote", "certificates", "dns", "agent"
 ];
 const panelWidths = new Set(["xsmall", "small", "medium", "large", "full"]);
 
@@ -77,9 +77,13 @@ function checkOptions(value, path, kind) {
     throw new Error(`${path} muss true, false oder ein Objekt sein.`);
   }
   const allowed = kind === "certificate"
-    ? ["enabled", "id", "name", "hostname", "port", "warning-days", "server-name", "reject-unauthorized"]
-    : ["enabled", "id", "name", "hostname", "type", "expected", "resolvers"];
+    ? ["enabled", "id", "name", "hostname", "port", "warning-days", "server-name", "reject-unauthorized", "agent"]
+    : ["enabled", "id", "name", "hostname", "type", "expected", "resolvers", "agent"];
   assertKnownKeys(value, allowed, path);
+  if (value.agent !== undefined && (!isNonEmptyString(value.agent)
+    || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(value.agent))) {
+    throw new Error(`${path}.agent ist ungültig.`);
+  }
   if (value.enabled === false) return null;
   return value;
 }
@@ -205,6 +209,7 @@ export function inventoryCertificates(inventory) {
       name: options.name ?? `${service.name} TLS`,
       hostname: options.hostname ?? url.hostname,
       port: options.port ?? Number(url.port || 443),
+      agent: options.agent ?? service.agent,
       scope: service.scope,
       environment: group.name,
       owner: { kind: "service", groupIndex, panelIndex, itemIndex }
@@ -221,6 +226,7 @@ export function inventoryCertificates(inventory) {
       name: options.name ?? `${server.name} TLS`,
       hostname: serverHostname(server, options, path),
       port: options.port ?? (monitoringConnection?.type === "tls" ? monitoringConnection.port ?? 2376 : 443),
+      agent: options.agent ?? server.agent,
       scope: server.scope,
       environment: group.name,
       owner: { kind: "server", id: server.id }
@@ -241,6 +247,7 @@ export function inventoryDnsChecks(inventory) {
       name: options.name ?? `${service.name} DNS`,
       hostname: options.hostname ?? url.hostname,
       type: options.type ?? "A",
+      agent: options.agent ?? service.agent,
       scope: service.scope,
       environment: group.name,
       owner: { kind: "service", groupIndex, panelIndex, itemIndex }
@@ -256,6 +263,7 @@ export function inventoryDnsChecks(inventory) {
       name: options.name ?? `${server.name} DNS`,
       hostname: serverHostname(server, options, path),
       type: options.type ?? "A",
+      agent: options.agent ?? server.agent,
       scope: server.scope,
       environment: group.name,
       owner: { kind: "server", id: server.id }
@@ -361,6 +369,10 @@ export function validateInventoryConfig(inventory) {
     }
     if (defaults.health !== undefined && !isPlainObject(defaults.health)) {
       throw new Error(`${path}.health muss ein Objekt sein.`);
+    }
+    if (defaults.agent !== undefined && (!isNonEmptyString(defaults.agent)
+      || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(defaults.agent))) {
+      throw new Error(`${path}.agent ist ungültig.`);
     }
   };
 

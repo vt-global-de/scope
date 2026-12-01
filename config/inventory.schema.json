@@ -22,21 +22,43 @@
   },
   "$defs": {
     "identifier": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
+    "agentKey": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
     "tags": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
     "scope": { "enum": ["include", "ignore"] },
     "layout": {
       "type": "object", "additionalProperties": false,
       "properties": { "width": { "enum": ["xsmall", "small", "medium", "large", "full"] } }
     },
-    "check": { "oneOf": [{ "type": "boolean" }, { "type": "object" }] },
+    "check": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" }, "id": { "$ref": "#/$defs/identifier" },
+            "name": { "type": "string", "minLength": 1 }, "hostname": { "type": "string", "minLength": 1 },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "warning-days": { "type": "integer", "minimum": 0 }, "server-name": { "type": "string", "minLength": 1 },
+            "reject-unauthorized": { "type": "boolean" }, "type": { "enum": ["A", "AAAA", "CNAME", "MX", "TXT", "SRV"] },
+            "expected": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "resolvers": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "agent": { "$ref": "#/$defs/agentKey" }
+          }
+        }
+      ]
+    },
     "health": {
       "type": "object", "additionalProperties": false,
       "properties": {
+        "type": { "enum": ["http", "tcp"] },
         "path": { "type": "string", "pattern": "^/" },
         "method": { "enum": ["HEAD", "GET"] },
         "expected-status": { "type": "array", "uniqueItems": true, "items": { "type": "integer", "minimum": 100, "maximum": 599 } },
         "follow-redirects": { "type": "boolean" },
-        "timeout-ms": { "type": "integer", "minimum": 250, "maximum": 60000 }
+        "timeout-ms": { "type": "integer", "minimum": 250, "maximum": 60000 },
+        "hostname": { "type": "string", "minLength": 1 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "agent": { "$ref": "#/$defs/agentKey" }
       }
     },
     "discoveryProvider": {
@@ -66,7 +88,8 @@
         "type": { "const": "link" }, "description": { "type": "string" }, "icon": { "type": "string" },
         "tags": { "$ref": "#/$defs/tags" }, "favorite": { "type": "boolean" }, "scope": { "$ref": "#/$defs/scope" },
         "depends-on": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/identifier" } },
-        "certificates": { "$ref": "#/$defs/check" }, "dns": { "$ref": "#/$defs/check" }, "health": { "$ref": "#/$defs/health" }
+        "certificates": { "$ref": "#/$defs/check" }, "dns": { "$ref": "#/$defs/check" }, "health": { "$ref": "#/$defs/health" },
+        "agent": { "$ref": "#/$defs/agentKey" }
       },
       "additionalProperties": false
     },
@@ -77,7 +100,8 @@
         "type": { "const": "link" }, "description": { "type": "string" }, "icon": { "type": "string" },
         "tags": { "$ref": "#/$defs/tags" }, "favorite": { "type": "boolean" }, "scope": { "$ref": "#/$defs/scope" },
         "depends-on": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/identifier" } },
-        "certificates": { "$ref": "#/$defs/check" }, "dns": { "$ref": "#/$defs/check" }, "health": { "$ref": "#/$defs/health" }
+        "certificates": { "$ref": "#/$defs/check" }, "dns": { "$ref": "#/$defs/check" }, "health": { "$ref": "#/$defs/health" },
+        "agent": { "$ref": "#/$defs/agentKey" }
       }
     },
     "serviceCategory": {
@@ -111,7 +135,8 @@
         "description": { "type": "string" }, "tags": { "$ref": "#/$defs/tags" }, "favorite": { "type": "boolean" },
         "scope": { "$ref": "#/$defs/scope" }, "enabled": { "type": "boolean" },
         "monitoring": { "type": "object" }, "remote": { "type": "object" },
-        "certificates": { "$ref": "#/$defs/check" }, "dns": { "$ref": "#/$defs/check" }
+        "certificates": { "$ref": "#/$defs/check" }, "dns": { "$ref": "#/$defs/check" },
+        "agent": { "$ref": "#/$defs/agentKey" }
       },
       "additionalProperties": false
     },
@@ -122,7 +147,8 @@
         "description": { "type": "string" }, "tags": { "$ref": "#/$defs/tags" }, "favorite": { "type": "boolean" },
         "scope": { "$ref": "#/$defs/scope" }, "enabled": { "type": "boolean" },
         "monitoring": { "type": "object" }, "remote": { "type": "object" },
-        "certificates": { "$ref": "#/$defs/check" }, "dns": { "$ref": "#/$defs/check" }
+        "certificates": { "$ref": "#/$defs/check" }, "dns": { "$ref": "#/$defs/check" },
+        "agent": { "$ref": "#/$defs/agentKey" }
       }
     },
     "serverCategory": {

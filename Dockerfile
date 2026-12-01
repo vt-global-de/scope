@@ -25,8 +25,11 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
+# Require the Alpine OpenSSL security fix even when the base image is older.
 RUN apk add --no-cache \
       freerdp \
+      'libcrypto3>=3.5.9-r2' \
+      'libssl3>=3.5.9-r2' \
       libstdc++ \
       novnc \
       openssh-client \
