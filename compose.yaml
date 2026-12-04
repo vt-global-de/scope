@@ -1,6 +1,6 @@
 services:
   scope:
-    image: ${SCOPE_IMAGE:-ghcr.io/vt-global-de/scope:1.2.0}
+    image: ${SCOPE_IMAGE:-ghcr.io/vt-global-de/scope:1.2.1}
     container_name: scope
     restart: unless-stopped
     depends_on:

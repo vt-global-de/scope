@@ -2,6 +2,7 @@ import { Terminal } from "/vendor/xterm/xterm.mjs";
 import { FitAddon } from "/vendor/xterm-addon-fit/addon-fit.mjs";
 import { supportedLocales, translate } from "/i18n.mjs";
 import { defaultIconBaseUrl, iconFallback, iconSource } from "/icons.mjs";
+import { filterOverviewRows, overviewChannelStatus, overviewProbeStatus, summarizeOverview } from "/overview-status.mjs";
 
 const overviewView = document.querySelector("#overview-view");
 const dashboardView = document.querySelector("#dashboard-view");
@@ -89,6 +90,15 @@ const maintenanceReason = document.querySelector("#maintenance-reason");
 const maintenanceCreate = document.querySelector("#maintenance-create");
 const maintenanceList = document.querySelector("#maintenance-list");
 const overviewGridElement = document.querySelector("#overview-grid");
+const overviewDetailsDialog = document.querySelector("#overview-details-dialog");
+const overviewDetailsTitle = document.querySelector("#overview-details-title");
+const overviewDetailsDescription = document.querySelector("#overview-details-description");
+const overviewDetailsSummary = document.querySelector("#overview-details-summary");
+const overviewDetailsFilters = document.querySelector("#overview-details-filters");
+const overviewDetailsContent = document.querySelector("#overview-details-content");
+let overviewModules = [];
+let selectedOverviewModule;
+let overviewDetailsFilter = "all";
 const overviewIssuesElement = document.querySelector("#overview-issues");
 const overviewUpdatedElement = document.querySelector("#overview-updated");
 const overviewHistoryElement = document.querySelector("#overview-history");
@@ -2047,6 +2057,7 @@ function renderNotifications(channels) {
         toggle.checked = payload.deliveryEnabled;
         result.textContent = t(payload.deliveryEnabled ? "notificationChannelEnabled" : "notificationChannelDisabled");
         result.dataset.state = "success";
+        renderOverview();
       } catch (error) {
         toggle.checked = !requested;
         result.textContent = t("notificationChannelUpdateFailed", { error: error.message });
@@ -2211,11 +2222,14 @@ function routeForOwner(owner) {
   return { href: "#overview" };
 }
 
-function createOverviewModule({ title, href, icon, total, up, detail, status }) {
+function createOverviewModule({ id, title, href, icon, rows, summary, detail }) {
+  const tile = document.createElement("article");
+  tile.className = "overview-module";
+  tile.dataset.module = id;
+  if (summary.status) tile.dataset.status = summary.status;
   const link = document.createElement("a");
-  link.className = "overview-module";
+  link.className = "overview-module-link";
   link.href = href;
-  if (status) link.dataset.status = status;
   const heading = document.createElement("span");
   heading.className = "overview-module-heading";
   const mark = document.createElement("i");
@@ -2225,30 +2239,110 @@ function createOverviewModule({ title, href, icon, total, up, detail, status }) 
   heading.append(mark, name);
   const value = document.createElement("span");
   value.className = "overview-module-value";
-  value.textContent = total ? `${up}/${total}` : "–";
+  value.textContent = rows.length ? `${summary.counts.up}/${rows.length}` : "–";
   const description = document.createElement("small");
   description.textContent = detail;
   link.append(heading, value, description);
-  return link;
+  const button = createTargetInfoButton(() => openOverviewDetails(id), summary.status);
+  button.classList.add("overview-info-button");
+  button.title = t("showOverviewStatus", { module: title });
+  button.setAttribute("aria-label", button.title);
+  button.setAttribute("aria-haspopup", "dialog");
+  button.setAttribute("aria-controls", overviewDetailsDialog.id);
+  tile.append(link, button);
+  return tile;
+}
+
+function serverOverviewChecks(server) {
+  const owner = { kind: "server", id: server.id };
+  const checks = [];
+  if (server.monitoringConfigured !== false) checks.push(["Docker", server]);
+  if (server.remoteConnection) {
+    const protocol = remoteConnections.find((item) => item.id === server.remoteConnection)?.protocol;
+    checks.push([protocol?.toUpperCase() || t("remoteAccess"), latestRemoteStatuses.find((item) => item.id === server.remoteConnection)]);
+  }
+  if (server.certificateMonitoring) checks.push(["TLS", latestCertificates.find((item) => sameOwner(item.owner, owner))]);
+  if (server.dnsMonitoring) checks.push(["DNS", latestDnsChecks.find((item) => sameOwner(item.owner, owner))]);
+  return checks;
 }
 
 function serverOverallStatus(server) {
-  const remoteStatus = server.remoteConnection
-    ? latestRemoteStatuses.find((item) => item.id === server.remoteConnection)?.status
-    : undefined;
-  const owner = { kind: "server", id: server.id };
-  const certificate = server.certificateMonitoring
-    ? latestCertificates.find((item) => sameOwner(item.owner, owner)) ?? { status: "pending" }
-    : null;
-  const dns = server.dnsMonitoring
-    ? latestDnsChecks.find((item) => sameOwner(item.owner, owner)) ?? { status: "pending" }
-    : null;
-  return aggregateTargetStatus([
-    server.monitoringConfigured === false ? null : { status: server.status },
-    server.remoteConnection ? { status: remoteStatus ?? "pending" } : null,
-    certificate,
-    dns
-  ]);
+  return aggregateTargetStatus(serverOverviewChecks(server).map(([, result]) => ({ status: overviewProbeStatus(result?.status) })));
+}
+
+function overviewCheck(label, result) {
+  const status = overviewProbeStatus(result?.status);
+  const text = result?.agentStatus === "unavailable"
+    ? t("overviewAgentUnavailable", { agent: result.agentKey })
+    : result?.status === "pending" && result.source === "agent"
+      ? t("overviewAgentPending", { agent: result.agentKey })
+      : localizedCheckStatus(result?.status ?? status);
+  return { label, status, text };
+}
+
+function createOverviewStatusRow(row) {
+  const article = document.createElement("article");
+  article.className = "target-check-row overview-status-row";
+  article.dataset.status = row.status === "paused" || row.status === "disabled" ? "pending" : row.status;
+  article.dataset.rowState = row.status;
+  const indicator = document.createElement("i");
+  indicator.className = "status-indicator";
+  indicator.setAttribute("aria-hidden", "true");
+  const copy = document.createElement("div");
+  const title = document.createElement("strong");
+  title.textContent = row.name;
+  const detail = document.createElement("small");
+  detail.textContent = row.context || "";
+  copy.append(title, detail);
+  for (const check of row.checks ?? []) {
+    if (check.status === "up") continue;
+    const note = document.createElement("small");
+    note.className = "overview-check-note";
+    note.dataset.status = check.status;
+    note.textContent = `${check.label}: ${check.text}`;
+    copy.append(note);
+  }
+  const status = document.createElement("span");
+  status.className = "overview-row-status";
+  status.textContent = row.statusText;
+  article.append(indicator, copy, status);
+  return article;
+}
+
+function renderOverviewDetails(module) {
+  overviewDetailsTitle.textContent = module.title;
+  overviewDetailsDescription.textContent = module.description;
+  const { counts, problems } = module.summary;
+  overviewDetailsSummary.replaceChildren(...Object.entries(module.labels)
+    .map(([status, label]) => createTargetDetailFact(t(label), String(counts[status]), status)));
+  for (const button of overviewDetailsFilters.querySelectorAll("button")) {
+    const filter = button.dataset.overviewFilter;
+    button.textContent = t(filter === "problems" ? "overviewProblems" : "overviewAll", {
+      count: filter === "problems" ? problems : module.rows.length
+    });
+    button.setAttribute("aria-pressed", String(filter === overviewDetailsFilter));
+  }
+  const rows = filterOverviewRows(module.rows, overviewDetailsFilter);
+  const list = document.createElement("div");
+  list.className = "target-check-list";
+  if (rows.length) list.append(...rows.map(createOverviewStatusRow));
+  else {
+    const empty = document.createElement("p");
+    empty.className = "overview-empty";
+    empty.textContent = t(overviewDetailsFilter === "problems" ? "overviewNoProblems" : "overviewNoTargets");
+    list.append(empty);
+  }
+  overviewDetailsContent.replaceChildren(list);
+}
+
+function openOverviewDetails(id) {
+  const module = overviewModules.find((item) => item.id === id);
+  if (!module) return;
+  selectedOverviewModule = id;
+  overviewDetailsFilter = module.summary.problems ? "problems" : "all";
+  renderOverviewDetails(module);
+  overviewDetailsDialog.showModal();
+  overviewDetailsContent.scrollTop = 0;
 }
 
 function historyEventRoute(event) {
@@ -2318,29 +2412,26 @@ function renderOverview() {
   const allServices = allServiceEntries();
   const allServers = serverList();
   const scopedServiceEntries = allServices.filter(({ item }) => isInScope(item));
-  const scopedServiceStatuses = latestStatuses.filter((status) => isInScope(serviceEntryForStatus(status)?.item));
-  const serviceTotal = scopedServiceEntries.length;
-  const serviceUp = scopedServiceStatuses.filter((item) => item.status === "up").length;
+  const serviceKey = ({ groupIndex, panelIndex, itemIndex }) => `${groupIndex}:${panelIndex}:${itemIndex}`;
+  const serviceStatuses = new Map(latestStatuses.map((status) => [serviceKey(status), status]));
+  const scopedServiceStatuses = scopedServiceEntries.map((entry) => serviceStatuses.get(serviceKey(entry))).filter(Boolean);
   const servers = allServers.filter(isInScope);
-  const serverUp = servers.filter((server) => serverOverallStatus(server) === "up").length;
-  const enabledChannels = latestNotificationChannels.filter((channel) => channel.enabled);
-  const readyChannels = enabledChannels.filter((channel) => channel.ready).length;
+  const serverStatuses = new Map(servers.map((server) => {
+    const checks = serverOverviewChecks(server).map(([label, result]) => overviewCheck(label, result));
+    return [server.id, { checks, status: aggregateTargetStatus(checks) }];
+  }));
+  const serverStatus = (server) => serverStatuses.get(server.id).status;
+  const enabledChannels = latestNotificationChannels.filter((channel) => ["up", "down"].includes(overviewChannelStatus(channel)));
   const healthChecks = [...latestCertificates, ...latestDnsChecks].filter((item) => isOwnerInScope(item.owner));
-  const serviceHealthDown = healthChecks.some((item) => item.status === "down" && item.owner?.kind === "service");
-  const serverHealthDown = healthChecks.some((item) => item.status === "down" && item.owner?.kind === "server");
-  const serviceHealthPending = healthChecks.some((item) => item.status === "pending" && item.owner?.kind === "service");
-  const agentResultsPending = scopedServiceStatuses.some((item) => item.status === "pending")
-    || healthChecks.some((item) => item.status === "pending");
   const checks = [
-    ...scopedServiceStatuses.map((item) => item.status),
-    ...servers.map(serverOverallStatus),
-    ...healthChecks.map((item) => item.status),
+    ...scopedServiceStatuses.map((item) => overviewProbeStatus(item.status)),
+    ...servers.map(serverStatus),
+    ...healthChecks.map((item) => overviewProbeStatus(item.status)),
     ...enabledChannels.map((channel) => channel.ready ? "up" : "down")
   ].filter((status) => ["up", "down"].includes(status));
   const healthy = checks.filter((status) => status === "up").length;
   const score = checks.length ? Math.round(healthy / checks.length * 100) : null;
   scopeScoreElement.textContent = score === null ? "–" : `${score}%`;
-  scopeFocusElement.dataset.status = checks.includes("down") ? "down" : agentResultsPending ? "pending" : checks.length ? "up" : "pending";
   const inventoryTotal = allServices.length + allServers.length;
   const scopedTotal = scopedServiceEntries.length + servers.length;
   scopeMembershipElement.textContent = t("scopeMembership", { included: scopedTotal, ignored: inventoryTotal - scopedTotal });
@@ -2353,22 +2444,55 @@ function renderOverview() {
   scopeTrendElement.textContent = trendPoints.length ? t("scopeTrend", { availability: trend24.toFixed(1) }) : t("scopeTrendPending");
 
   const modules = [];
-  if (appCapabilities.services) modules.push(createOverviewModule({
-    title: t("services"), href: `#services/${groupSlugs[0] ?? ""}`, icon: "▦", total: serviceTotal, up: serviceUp,
-    detail: t("reachableTargets"), status: scopedServiceStatuses.some((item) => item.status === "down") || serviceHealthDown
-      ? "down" : scopedServiceStatuses.some((item) => item.status === "pending") || serviceHealthPending ? "pending" : serviceTotal ? "up" : undefined
-  }));
-  if (appCapabilities.servers) modules.push(createOverviewModule({
-    title: t("server"), href: `#servers/${serverGroupSlugs[0] ?? ""}`, icon: "⌁", total: servers.length, up: serverUp,
-    detail: t("availableHosts"), status: servers.some((server) => serverOverallStatus(server) === "down") || serverHealthDown ? "down" : servers.length ? "up" : undefined
-  }));
-  if (appCapabilities.notifications) modules.push(createOverviewModule({
-    title: t("notifications"), href: "#notifications", icon: "△", total: latestNotificationChannels.length, up: readyChannels,
-    detail: t("readyChannels"), status: enabledChannels.some((channel) => !channel.ready) ? "down" : enabledChannels.length ? "up" : undefined
-  }));
-  overviewGridElement.replaceChildren(...modules);
+  const targetLabels = { up: "checkStatus_up", down: "checkStatus_down", pending: "checkStatus_pending" };
+  const channelLabels = { up: "ready", down: "overviewChannelNotReady", paused: "overviewChannelPaused", disabled: "disabled" };
+  if (appCapabilities.services) modules.push({
+    id: "services", title: t("services"), href: `#services/${groupSlugs[0] ?? ""}`, icon: "▦",
+    detail: t("reachableTargets"), description: t("overviewServiceStatusDescription"), labels: targetLabels,
+    rows: scopedServiceEntries.map((entry) => {
+      const { item, group } = entry;
+      const primary = overviewCheck(t("primaryCheck"), serviceStatuses.get(serviceKey(entry)));
+      const owner = { kind: "service", ...entry };
+      const checks = primary.status === "pending" ? [primary] : [];
+      if (checkEnabled(item.certificates)) checks.push(overviewCheck("TLS", latestCertificates.find((result) => sameOwner(result.owner, owner))));
+      if (checkEnabled(item.dns)) checks.push(overviewCheck("DNS", latestDnsChecks.find((result) => sameOwner(result.owner, owner))));
+      return { name: item.name, context: group.name, status: primary.status, statusText: t(targetLabels[primary.status]), checks };
+    })
+  });
+  if (appCapabilities.servers) modules.push({
+    id: "servers", title: t("servers"), href: `#servers/${serverGroupSlugs[0] ?? ""}`, icon: "⌁",
+    detail: t("availableHosts"), description: t("overviewServerStatusDescription"), labels: targetLabels,
+    rows: servers.map((server) => {
+      const { status, checks } = serverStatuses.get(server.id);
+      return {
+        name: server.name, context: server.groupName || server.environment, status, statusText: t(targetLabels[status]),
+        checks
+      };
+    })
+  });
+  if (appCapabilities.notifications) modules.push({
+    id: "notifications", title: t("notifications"), href: "#notifications", icon: "△",
+    detail: t("readyChannels"), description: t("overviewChannelStatusDescription"), labels: channelLabels,
+    rows: latestNotificationChannels.map((channel) => {
+      const status = overviewChannelStatus(channel);
+      return { name: channel.name, context: channel.type?.toUpperCase(), status, statusText: t(channelLabels[status]) };
+    })
+  });
+  overviewModules = modules.map((module) => ({ ...module, summary: summarizeOverview(module.rows) }));
+  const pendingTargets = overviewModules.reduce((count, { summary }) => count + summary.pendingTargets, 0);
+  scopeFocusElement.dataset.status = checks.includes("down") ? "down" : pendingTargets || !checks.length ? "pending" : "up";
+  const active = document.activeElement;
+  const focusedTile = overviewGridElement.contains(active) ? active.closest(".overview-module") : null;
+  const focusedAction = active?.classList.contains("overview-info-button") ? "button" : "a";
+  overviewGridElement.replaceChildren(...overviewModules.map(createOverviewModule));
+  if (focusedTile) overviewGridElement.querySelector(`[data-module="${focusedTile.dataset.module}"] ${focusedAction}`)?.focus({ preventScroll: true });
+  if (overviewDetailsDialog.open) {
+    const module = overviewModules.find((item) => item.id === selectedOverviewModule);
+    if (module) renderOverviewDetails(module);
+    else overviewDetailsDialog.close();
+  }
 
-  const unavailableServerIds = new Set(servers.filter((server) => serverOverallStatus(server) === "down").map((server) => server.id));
+  const unavailableServerIds = new Set(servers.filter((server) => serverStatus(server) === "down").map((server) => server.id));
   const dependentCounts = new Map();
   for (const { item } of scopedServiceEntries) {
     for (const id of item["depends-on"] ?? []) {
@@ -2380,11 +2504,11 @@ function renderOverview() {
     return !(entry?.item["depends-on"] ?? []).some((id) => unavailableServerIds.has(id));
   };
   const issues = [
-    ...scopedServiceStatuses.filter((item) => item.status === "down" && serviceIsRootIssue(item)).map((item) => {
+    ...scopedServiceStatuses.filter((item) => overviewProbeStatus(item.status) === "down" && serviceIsRootIssue(item)).map((item) => {
       const entry = serviceEntryForStatus(item);
       return { name: entry?.item.name ?? t("unknown"), type: t("services"), href: `#services/${entry?.group.id ?? groupSlugs[0] ?? ""}` };
     }),
-    ...servers.filter((server) => serverOverallStatus(server) === "down").map((server) => ({
+    ...servers.filter((server) => serverStatus(server) === "down").map((server) => ({
       name: server.name,
       type: dependentCounts.has(server.id) ? t("dependentServicesAffected", { count: dependentCounts.get(server.id) }) : t("server"),
       href: `#servers/${server.groupId}`
@@ -2392,11 +2516,11 @@ function renderOverview() {
     ...enabledChannels.filter((channel) => !channel.ready).map((channel) => ({
       name: channel.name, type: t("notifications"), href: "#notifications"
     })),
-    ...latestCertificates.filter((item) => item.status === "down" && isOwnerInScope(item.owner)).map((item) => {
+    ...latestCertificates.filter((item) => overviewProbeStatus(item.status) === "down" && isOwnerInScope(item.owner)).map((item) => {
       const target = routeForOwner(item.owner);
       return { name: target.name ?? item.name, type: "TLS", href: target.href };
     }),
-    ...latestDnsChecks.filter((item) => item.status === "down" && isOwnerInScope(item.owner)).map((item) => {
+    ...latestDnsChecks.filter((item) => overviewProbeStatus(item.status) === "down" && isOwnerInScope(item.owner)).map((item) => {
       const target = routeForOwner(item.owner);
       return { name: target.name ?? item.name, type: "DNS", href: target.href };
     })
@@ -2404,7 +2528,9 @@ function renderOverview() {
   if (!issues.length) {
     const empty = document.createElement("p");
     empty.className = "overview-empty";
-    empty.textContent = checks.length && !agentResultsPending ? t("allSystemsOperational") : t("waitingForChecks");
+    empty.textContent = pendingTargets
+      ? t("overviewNoOutagesPending", { count: pendingTargets })
+      : t(checks.length ? "allSystemsOperational" : "waitingForChecks");
     overviewIssuesElement.replaceChildren(empty);
   } else {
     overviewIssuesElement.replaceChildren(...issues.slice(0, 8).map((issue) => {
@@ -2420,6 +2546,12 @@ function renderOverview() {
       link.append(dot, name, type);
       return link;
     }));
+    if (pendingTargets) {
+      const pending = document.createElement("p");
+      pending.className = "overview-empty";
+      pending.textContent = t("overviewPendingTargets", { count: pendingTargets });
+      overviewIssuesElement.append(pending);
+    }
   }
   overviewUpdatedElement.textContent = checks.length ? t("updatedNow") : "";
   renderHistory();
@@ -3816,6 +3948,20 @@ targetDetailsDialog.addEventListener("click", (event) => {
   if (event.target === targetDetailsDialog) targetDetailsDialog.close();
 });
 targetDetailsDialog.addEventListener("close", () => { selectedTargetDetails = undefined; });
+document.querySelector("#overview-details-close").addEventListener("click", () => overviewDetailsDialog.close());
+overviewDetailsDialog.addEventListener("close", () => {
+  const module = selectedOverviewModule;
+  selectedOverviewModule = undefined;
+  overviewGridElement.querySelector(`[data-module="${module}"] .overview-info-button`)?.focus({ preventScroll: true });
+});
+overviewDetailsFilters.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-overview-filter]");
+  const module = overviewModules.find((item) => item.id === selectedOverviewModule);
+  if (!button || !module) return;
+  overviewDetailsFilter = button.dataset.overviewFilter;
+  renderOverviewDetails(module);
+  overviewDetailsContent.scrollTop = 0;
+});
 
 agentEnrollmentCreate.addEventListener("click", async () => {
   agentEnrollmentCreate.disabled = true;

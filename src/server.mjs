@@ -561,8 +561,12 @@ export function buildServer() {
         return;
       }
       if (startupFailure) {
+        if (["/healthz", "/readyz"].includes(url.pathname)) {
+          sendJson(response, 503, { error: startupFailure });
+          return;
+        }
         if ((request.method === "GET" || request.method === "HEAD")
-          && !["/healthz", "/readyz"].includes(url.pathname) && !url.pathname.startsWith("/api/")) {
+          && !url.pathname.startsWith("/api/")) {
           await serveStatic("/config-error.html", response);
           return;
         }
@@ -1258,6 +1262,10 @@ export function buildServer() {
     }
   });
   server.on("upgrade", async (request, socket, head) => {
+    if (startupFailure || shuttingDown) {
+      socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+      return;
+    }
     try {
       const inventory = await getValidatedInventory();
       const passwordAuthEnabled = inventory.authenticate === true;
@@ -1274,29 +1282,7 @@ export function buildServer() {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  try {
-    await database.initialize();
-    await database.health();
-    metrics.setDatabaseUp(database.enabled);
-  } catch (error) {
-    metrics.setDatabaseUp(false);
-    startupFailure = `PostgreSQL konnte nicht vorbereitet werden: ${error.message}`;
-    console.error(startupFailure);
-  }
-  let startupInventory;
-  if (!startupFailure) {
-    try {
-      startupInventory = await getValidatedInventory();
-    } catch (error) {
-      console.error(`Scope startet mit ungültiger Konfiguration: ${error.message}`);
-    }
-  }
-  if (startupInventory) {
-    userAuthenticator.assertAvailable(startupInventory.authenticate === true);
-    await getEnabledConnections();
-  }
-  if (!startupFailure) notificationDispatcher.start();
-
+  startupFailure = "Scope wird vorbereitet.";
   const server = buildServer();
   server.listen(port, host, () => {
     console.log(`Scope läuft auf http://${host}:${port}`);
@@ -1331,11 +1317,43 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     }, delay);
     historyTimer.unref();
   };
-  scheduleHistory();
+  let startupTimer;
+  let startupRetryMs = 1000;
+  let startupRetried = false;
+  const initialize = async () => {
+    try {
+      await database.initialize();
+      await database.health();
+      const inventory = await getValidatedInventory().catch((error) => {
+        console.error(`Scope startet mit ungültiger Konfiguration: ${error.message}`);
+      });
+      if (inventory) {
+        userAuthenticator.assertAvailable(inventory.authenticate === true);
+        await getEnabledConnections();
+      }
+    } catch (error) {
+      if (shuttingDown) return;
+      metrics.setDatabaseUp(false);
+      startupFailure = `Scope konnte nicht vorbereitet werden: ${error.message}`;
+      if (!database.enabled) throw error;
+      console.error(`${startupFailure}; nächster Versuch in ${startupRetryMs / 1000} s.`);
+      startupRetried = true;
+      startupTimer = setTimeout(() => { void initialize(); }, startupRetryMs);
+      startupRetryMs = Math.min(startupRetryMs * 2, 30_000);
+      return;
+    }
+    if (shuttingDown) return;
+    metrics.setDatabaseUp(database.enabled);
+    if (startupRetried) console.info("PostgreSQL ist wieder erreichbar; Scope ist betriebsbereit.");
+    startupFailure = undefined;
+    notificationDispatcher.start();
+    scheduleHistory();
+  };
 
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearTimeout(startupTimer);
     clearTimeout(historyTimer);
     notificationDispatcher.close();
     sessions.closeAll();
@@ -1350,4 +1368,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   };
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);
+  await initialize();
 }

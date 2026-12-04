@@ -2,6 +2,32 @@
 
 All notable changes to Scope are documented here. Versions follow semantic versioning.
 
+## 1.2.1 - 2026-12-04
+
+### Improved
+
+- Added status details to the overview cards for services, servers and notifications, showing which targets make up each total without leaving the overview.
+- Show how many targets are still awaiting results without treating them as outages.
+
+### Fixed
+
+- Scope now recovers automatically if PostgreSQL starts later, for example after a Docker host reboot. It retries database initialization and stays unready until startup completes, without requiring a container restart.
+- Refresh the overview immediately when automatic delivery is paused or resumed on a notification channel.
+
+### Security
+
+- Require Alpine BusyBox 1.37.0-r32 or newer in both runtime images to address CVE-2026-140044.
+
+<!-- scope:reddit
+Title: Scope 1.2.1 — clearer health summaries and recovery after host reboots
+
+Scope 1.2.1 is a stability update. If PostgreSQL starts after Scope during a host reboot, Scope now reconnects automatically instead of needing a manual restart.
+
+The overview cards also have a status button: if you see 85/87, you can now see which services are down and which are simply waiting for a check result. The application and agent images include a BusyBox security update.
+
+No new configuration or database migration is needed when upgrading from 1.2.0.
+-->
+
 ## 1.2.0 - 2026-12-01
 
 - Require Alpine OpenSSL runtime libraries with the fix for CVE-2026-124709 in both container images.

@@ -61,6 +61,12 @@ Goal: optionally collect useful operational signals across network zones without
 
 An agent is required only for checks or local signals that explicitly run through that agent. Standard dashboards, centralized checks, direct Docker monitoring, notifications and remote sessions remain usable without one.
 
+## 1.2.1 — Stability and status details · Shipped
+
+- Recover automatically when PostgreSQL starts after Scope.
+- Explain service, server and notification totals directly in the overview.
+- Ship updated Alpine BusyBox packages in both images.
+
 ## 1.3 — Identity and access · Planned
 
 Goal: integrate Scope with established identity systems and make access policy clearer as installations grow.
@@ -71,6 +77,12 @@ Goal: integrate Scope with established identity systems and make access policy c
 - Session visibility, revocation and clearer login history.
 - Map external groups to Scope roles without turning the external identity provider into a hard dependency for local recovery.
 - Apply the same auditable authorization model to direct and agent-assisted operations.
+
+### Optional guest service view
+
+- Evaluate an inventory-driven, read-only landing view for unauthenticated visitors. Keep it off by default, even with authentication enabled, and require an explicit list of services to show. An empty list exposes nothing.
+- Guests are anonymous, not signed-in Viewers. Expose only selected service names and coarse availability by default, with links only when explicitly shared. Do not expose server or Docker details, notifications, administration, remote sessions, or the full inventory or its APIs.
+- Enforce guest access at the server, not just by hiding navigation. Keep an explicit sign-in for private views. An existing OIDC session can make that sign-in seamless without assigning a role to an unidentified visitor.
 
 ## 1.4 — Alerting and operations · Planned
 

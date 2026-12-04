@@ -67,6 +67,100 @@ test("loads the Scope overview and primary navigation", async ({ page }) => {
   await expect(page.locator("#config-error")).toHaveCount(0);
 });
 
+test("explains overview totals without leaving the dashboard", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/meta", async (route) => {
+    const response = await route.fetch();
+    const meta = await response.json();
+    await route.fulfill({ response, json: { ...meta, capabilities: { ...meta.capabilities, certificates: true, notifications: true } } });
+  });
+  await page.route("**/api/account", (route) => route.fulfill({ json: { user: { username: "test-admin", role: "admin" } } }));
+  let confirmedProblems = true;
+  const targets = [
+    { id: "reachable", name: "Reachable service", certificates: true },
+    { id: "offline", name: "Offline service" },
+    { id: "waiting", name: "Waiting service" }
+  ];
+  await page.route("**/api/config", (route) => route.fulfill({ json: {
+    groups: [{ id: "lab", name: "Lab Area", panels: [{ id: "services", name: "Services", items: targets.map((target) => ({ ...target, url: "https://example.test/" })) }] }]
+  } }));
+  await page.route("**/api/status", (route) => route.fulfill({ json: { items: [
+    { groupIndex: 0, panelIndex: 0, itemIndex: 0, status: "up" },
+    { groupIndex: 0, panelIndex: 0, itemIndex: 1, status: confirmedProblems ? "down" : "up" },
+    { groupIndex: 0, panelIndex: 0, itemIndex: 2, status: "pending", source: "agent", agentStatus: "unavailable", agentKey: "lab-agent" }
+  ] } }));
+  await page.route("**/api/certificates", (route) => route.fulfill({ json: { items: [
+    { owner: { kind: "service", groupIndex: 0, panelIndex: 0, itemIndex: 0 }, status: confirmedProblems ? "down" : "up" }
+  ] } }));
+  await page.route("**/api/remote/connections", (route) => route.fulfill({ json: { connections: [] } }));
+  await page.route("**/api/monitoring", (route) => route.fulfill({ json: { hosts: [
+    { id: "agent-host", name: "Agent monitored host", groupId: "local", groupName: "Local", connectionType: "tcp",
+      status: "pending", source: "agent", agentStatus: "unavailable", agentKey: "lab-agent" }
+  ] } }));
+  const channels = [
+    { id: "ready", name: "Ready channel", enabled: true, ready: true, deliveryEnabled: true },
+    { id: "paused", name: "Paused channel", enabled: true, ready: true, deliveryEnabled: false },
+    { id: "incomplete", name: "Incomplete channel", enabled: true, ready: false, deliveryEnabled: true }
+  ].map((channel) => ({ ...channel, type: "smtp", missingVariables: [], missingFields: [] }));
+  await page.route("**/api/notifications", (route) => route.fulfill({ json: { channels } }));
+  await page.route("**/api/notifications/ready/enabled", (route) => {
+    channels[0].deliveryEnabled = route.request().postDataJSON().enabled;
+    return route.fulfill({ json: { deliveryEnabled: channels[0].deliveryEnabled } });
+  });
+  await page.goto("/#overview");
+  const tile = page.locator('#overview-grid [data-module="services"]');
+  await expect(tile.locator(".overview-module-value")).toHaveText("1/3");
+  await expect(tile.getByRole("link")).toHaveAttribute("href", "#services/lab");
+  await tile.getByRole("button").press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Services" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Problems (2)" })).toHaveAttribute("aria-pressed", "true");
+  await expect(dialog.locator(".overview-status-row")).toHaveCount(2);
+  const reachable = dialog.locator(".overview-status-row").filter({ hasText: "Reachable service" });
+  await expect(reachable).toHaveAttribute("data-row-state", "up");
+  await expect(reachable).toContainText("TLS:");
+  await dialog.getByRole("button", { name: "All (3)" }).click();
+  await expect(dialog.locator(".overview-status-row")).toHaveCount(3);
+  await expect(dialog.getByText(/Scope Agent lab-agent is unavailable/)).toBeVisible();
+  await expect(dialog.getByText("Lab Area").first()).toBeVisible();
+  await expect(page).toHaveURL(/#overview$/);
+  expect(await dialog.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(tile.getByRole("button")).toBeFocused();
+  const servers = page.locator('#overview-grid [data-module="servers"]');
+  await expect(servers.locator(".overview-module-value")).toHaveText("0/1");
+  await expect(servers).toHaveAttribute("data-status", "pending");
+  await servers.getByRole("button").click();
+  const serverDialog = page.getByRole("dialog", { name: "Servers" });
+  await expect(serverDialog.getByRole("button", { name: "All (1)" })).toHaveAttribute("aria-pressed", "true");
+  await expect(serverDialog.locator('[data-row-state="pending"]')).toContainText("Scope Agent lab-agent is unavailable");
+  await serverDialog.getByRole("button", { name: "Close status overview" }).click();
+  const notifications = page.locator('#overview-grid [data-module="notifications"]');
+  await expect(notifications.locator(".overview-module-value")).toHaveText("1/3");
+  await notifications.getByRole("button").click();
+  const notificationDialog = page.getByRole("dialog", { name: "Notifications" });
+  await expect(notificationDialog.getByRole("button", { name: "Problems (1)" })).toHaveAttribute("aria-pressed", "true");
+  await notificationDialog.getByRole("button", { name: "All (3)" }).click();
+  await expect(notificationDialog.locator('[data-row-state="paused"]')).toContainText("Paused channel");
+  await notificationDialog.getByRole("button", { name: "Close status overview" }).click();
+  await expect(page.locator("#overview-issues")).toContainText("Pending targets: 2");
+  await notifications.getByRole("link").click();
+  const deliveryToggle = page.locator("#notifications-view .insight-card").filter({ hasText: "Ready channel" }).getByRole("switch");
+  await deliveryToggle.uncheck();
+  await expect(notifications.locator(".overview-module-value")).toHaveText("0/3");
+  await deliveryToggle.check();
+  await expect(notifications.locator(".overview-module-value")).toHaveText("1/3");
+
+  confirmedProblems = false;
+  channels[2].deliveryEnabled = false;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.locator("#overview-nav-link").click();
+  await expect(page.locator("#overview-issues")).toHaveText("No confirmed outages · Pending targets: 2");
+  await tile.getByRole("link").click();
+  await expect(page).toHaveURL(/#services\/lab$/);
+});
+
 test("offers protocol-specific remote controls without overflowing the session", async ({ page }) => {
   await page.goto("/");
   await page.locator("#session-view").evaluate((session) => {

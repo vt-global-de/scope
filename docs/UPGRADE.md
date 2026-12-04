@@ -33,6 +33,10 @@ Agents first deployed from a 1.2 pre-release build need a stable `SCOPE_AGENT_KE
 
 Never roll an older Scope image back against a database that has already been migrated unless the release notes explicitly permit it. Restore the pre-upgrade database dump for a full rollback.
 
+### From 1.2.0 to 1.2.1
+
+No database migration, inventory change or agent re-enrollment is required. Pull the 1.2.1 images and retain the existing PostgreSQL and agent identity volumes. The app now recovers automatically if PostgreSQL starts later; the app and agent images both include the BusyBox security fix.
+
 ## Restore
 
 Stop Scope, restore the dump with `scripts/restore.sh backup.dump`, then start the intended Scope version. Test login, status history, remote access and a notification before deleting the previous volume or backup.

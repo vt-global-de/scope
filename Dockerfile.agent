@@ -9,8 +9,14 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
-# Require the Alpine OpenSSL security fix even when the base image is older.
-RUN apk add --no-cache libstdc++ 'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2' \
+# Require the Alpine BusyBox and OpenSSL fixes even with an older base image.
+RUN apk add --no-cache \
+      'busybox>=1.37.0-r32' \
+      'busybox-binsh>=1.37.0-r32' \
+      'libcrypto3>=3.5.9-r2' \
+      'libssl3>=3.5.9-r2' \
+      libstdc++ \
+      'ssl_client>=1.37.0-r32' \
     && addgroup -g 1000 scope-agent \
     && adduser -u 1000 -G scope-agent -s /sbin/nologin -D scope-agent \
     && mkdir -p /var/lib/scope-agent \

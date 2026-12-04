@@ -72,11 +72,11 @@ jobs:
           docker buildx build --platform linux/amd64 --file Dockerfile.agent --load --tag "$AGENT_SMOKE_IMAGE" .
           docker run --rm --entrypoint node "$AGENT_SMOKE_IMAGE" -e "import('./src/agent.mjs')"
 
-      - name: Start Scope and PostgreSQL
+      - name: Verify Scope recovers when PostgreSQL starts late
         run: |
           set -euo pipefail
           docker network create "$NETWORK"
-          docker run -d \
+          docker create \
             --name "$POSTGRES_CONTAINER" \
             --network "$NETWORK" \
             -e POSTGRES_DB=scope \
@@ -84,25 +84,26 @@ jobs:
             -e POSTGRES_PASSWORD=scope-test-password \
             postgres:17-alpine
 
-          ready=false
-          for attempt in $(seq 1 30); do
-            if docker exec "$POSTGRES_CONTAINER" pg_isready -U scope -d scope; then
-              ready=true
-              break
-            fi
-            sleep 1
-          done
-          test "$ready" = true
-
           docker run -d \
             --name "$APP_CONTAINER" \
             --network "$NETWORK" \
             -e DATABASE_URL="postgres://scope:scope-test-password@$POSTGRES_CONTAINER:5432/scope" \
             -e SCOPE_AGENT_ENROLLMENT_SECRET=scope-ci-agent-enrollment-secret-with-48-bytes \
             "$SMOKE_IMAGE"
+          started_at="$(docker inspect --format '{{.State.StartedAt}}' "$APP_CONTAINER")"
+          blocked=false
+          for attempt in $(seq 1 30); do
+            if docker exec "$APP_CONTAINER" node -e 'fetch("http://127.0.0.1:3000/readyz").then(async r => { if (r.status !== 503 || !(await r.json()).error?.startsWith("Scope konnte nicht vorbereitet werden:")) process.exitCode = 1; }).catch(() => { process.exitCode = 1; })'; then
+              blocked=true
+              break
+            fi
+            sleep 1
+          done
+          test "$blocked" = true
+          docker start "$POSTGRES_CONTAINER"
 
           ready=false
-          for attempt in $(seq 1 45); do
+          for attempt in $(seq 1 60); do
             if docker exec "$APP_CONTAINER" wget -q -O /dev/null http://127.0.0.1:3000/readyz; then
               ready=true
               break
@@ -110,6 +111,7 @@ jobs:
             sleep 1
           done
           test "$ready" = true
+          test "$(docker inspect --format '{{.State.StartedAt}}' "$APP_CONTAINER")" = "$started_at"
 
       - name: Enroll and connect Scope Agent
         run: |

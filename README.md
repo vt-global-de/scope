@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Release 1.2.0" src="https://img.shields.io/badge/release-1.2.0-40c4cf?style=flat-square">
+  <img alt="Release 1.2.1" src="https://img.shields.io/badge/release-1.2.1-40c4cf?style=flat-square">
   <img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7658b5?style=flat-square">
   <img alt="YAML inventory" src="https://img.shields.io/badge/inventory-YAML-cb8f2e?style=flat-square">
   <img alt="Docker amd64 and arm64" src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ed?style=flat-square">
@@ -93,7 +93,7 @@ docker compose ps
 docker compose logs -f scope
 ```
 
-The example stack uses the immutable `ghcr.io/vt-global-de/scope:1.2.0` image. Build the image locally only when developing Scope itself:
+The example stack uses the immutable `ghcr.io/vt-global-de/scope:1.2.1` image. Build the image locally only when developing Scope itself:
 
 ```sh
 docker build -t scope:local .

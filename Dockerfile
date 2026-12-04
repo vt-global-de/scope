@@ -25,8 +25,10 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
-# Require the Alpine OpenSSL security fix even when the base image is older.
+# Require the Alpine BusyBox and OpenSSL fixes even with an older base image.
 RUN apk add --no-cache \
+      'busybox>=1.37.0-r32' \
+      'busybox-binsh>=1.37.0-r32' \
       freerdp \
       'libcrypto3>=3.5.9-r2' \
       'libssl3>=3.5.9-r2' \
@@ -34,6 +36,7 @@ RUN apk add --no-cache \
       novnc \
       openssh-client \
       sshpass \
+      'ssl_client>=1.37.0-r32' \
       websockify \
       x11vnc \
       xvfb \
