@@ -4,6 +4,12 @@ title: Scope
 subtitle: Infrastructure Control Plane
 authenticate: false
 
+# Optional: enable only with authenticate: true. Mark services (or their
+# defaults) with guest: true before they appear in the guest dashboard.
+# guest:
+#   enabled: true
+#   share-link: true
+
 # Discovery is provider-neutral. Every adapter produces the same normalized
 # inventory model; none of the reverse-proxy drivers is required by Scope.
 discovery:
@@ -47,6 +53,7 @@ menu:
                 name: Scope
                 description: This Scope instance
                 url: http://localhost:3000
+                # guest: true
                 health:
                   path: /readyz
                   expected-status: [200]

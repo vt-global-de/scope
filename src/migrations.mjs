@@ -181,6 +181,55 @@ export const migrations = [
       await sql`CREATE INDEX IF NOT EXISTS agent_check_result_received_idx
         ON agent_check_result (received_at DESC)`;
     }
+  },
+  {
+    version: 9,
+    name: "oidc-identities",
+    async up(sql) {
+      await sql`ALTER TABLE app_user
+        ADD COLUMN oidc_issuer TEXT,
+        ADD COLUMN oidc_subject TEXT,
+        ADD CONSTRAINT app_user_oidc_identity_unique UNIQUE (oidc_issuer, oidc_subject),
+        ADD CONSTRAINT app_user_oidc_identity_check CHECK (
+          (oidc_issuer IS NULL AND oidc_subject IS NULL)
+          OR (oidc_issuer IS NOT NULL AND oidc_subject IS NOT NULL AND role IN ('viewer', 'operator') AND password_hash = 'oidc')
+        )`;
+      await sql`ALTER TABLE user_session ADD COLUMN oidc_policy TEXT`;
+    }
+  },
+  {
+    version: 10,
+    name: "shared-guest-layout",
+    async up(sql) {
+      await sql`CREATE TABLE IF NOT EXISTS guest_dashboard_layout (
+        singleton SMALLINT PRIMARY KEY CHECK (singleton = 1),
+        cards JSONB NOT NULL CHECK (jsonb_typeof(cards) = 'array'),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`;
+    }
+  },
+  {
+    version: 11,
+    name: "oidc-admin-role",
+    async up(sql) {
+      await sql`ALTER TABLE app_user DROP CONSTRAINT app_user_oidc_identity_check,
+        ADD CONSTRAINT app_user_oidc_identity_check CHECK (
+          (oidc_issuer IS NULL AND oidc_subject IS NULL)
+          OR (oidc_issuer IS NOT NULL AND oidc_subject IS NOT NULL
+            AND role IN ('viewer', 'operator', 'admin') AND password_hash = 'oidc')
+        )`;
+    }
+  },
+  {
+    version: 12,
+    name: "local-mfa-and-session-management",
+    async up(sql) {
+      await sql`ALTER TABLE app_user
+        ADD COLUMN mfa_secret TEXT,
+        ADD COLUMN mfa_last_step BIGINT,
+        ADD COLUMN mfa_recovery_hashes JSONB NOT NULL DEFAULT '[]'::jsonb`;
+      await sql`ALTER TABLE user_session ADD COLUMN public_id UUID NOT NULL DEFAULT gen_random_uuid() UNIQUE`;
+    }
   }
 ];
 

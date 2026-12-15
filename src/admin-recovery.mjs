@@ -13,7 +13,8 @@ const database = createDatabase();
 try {
   await database.initialize();
   const account = await database.resetAdminAccount({
-    username, displayName: displayName || username, passwordHash: await hashPassword(password)
+    username, displayName: displayName || username, passwordHash: await hashPassword(password),
+    resetMfa: process.env.SCOPE_RECOVERY_RESET_MFA === "true"
   });
   await database.recordAudit({ actor: "recovery-cli", action: "user.admin_recovered", targetType: "user", targetId: String(account.id) });
   process.stdout.write(`Administratorkonto ${account.username} wurde aktiviert und zurückgesetzt.\n`);

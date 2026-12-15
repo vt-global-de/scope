@@ -9,6 +9,13 @@
     "title": { "type": "string", "minLength": 1 },
     "subtitle": { "type": "string" },
     "authenticate": { "type": "boolean" },
+    "guest": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "share-link": { "type": "boolean" }
+      }
+    },
     "discovery": { "$ref": "#/$defs/discovery" },
     "menu": {
       "type": "object",
@@ -20,6 +27,8 @@
       }
     }
   },
+  "if": { "required": ["guest"], "properties": { "guest": { "required": ["enabled"], "properties": { "enabled": { "const": true } } } } },
+  "then": { "required": ["authenticate"], "properties": { "authenticate": { "const": true } } },
   "$defs": {
     "identifier": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
     "agentKey": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
@@ -82,10 +91,20 @@
         "providers": { "type": "array", "items": { "$ref": "#/$defs/discoveryProvider" } }
       }
     },
+    "guestService": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object", "additionalProperties": false, "required": ["share-link"],
+          "properties": { "share-link": { "type": "boolean" } }
+        }
+      ]
+    },
     "serviceDefaults": {
       "type": "object",
       "properties": {
         "type": { "const": "link" }, "description": { "type": "string" }, "icon": { "type": "string" },
+        "guest": { "$ref": "#/$defs/guestService" },
         "tags": { "$ref": "#/$defs/tags" }, "favorite": { "type": "boolean" }, "scope": { "$ref": "#/$defs/scope" },
         "depends-on": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/identifier" } },
         "certificates": { "$ref": "#/$defs/check" }, "dns": { "$ref": "#/$defs/check" }, "health": { "$ref": "#/$defs/health" },
@@ -97,6 +116,7 @@
       "type": "object", "additionalProperties": false, "required": ["name"],
       "properties": {
         "id": { "$ref": "#/$defs/identifier" }, "name": { "type": "string", "minLength": 1 }, "url": { "type": "string" },
+        "guest": { "$ref": "#/$defs/guestService" },
         "type": { "const": "link" }, "description": { "type": "string" }, "icon": { "type": "string" },
         "tags": { "$ref": "#/$defs/tags" }, "favorite": { "type": "boolean" }, "scope": { "$ref": "#/$defs/scope" },
         "depends-on": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/identifier" } },

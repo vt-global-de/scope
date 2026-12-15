@@ -1,5 +1,6 @@
 import { createHash, randomBytes, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
+import { mfaAttemptKey, mfaFailure, mfaLimit } from "./local-mfa.mjs";
 
 const scrypt = promisify(scryptCallback);
 const cookieName = "scope_session";
@@ -20,12 +21,14 @@ function cookieValue(request, name) {
   for (const part of header.split(";")) {
     const separator = part.indexOf("=");
     if (separator === -1) continue;
-    if (part.slice(0, separator).trim() === name) return decodeURIComponent(part.slice(separator + 1).trim());
+    if (part.slice(0, separator).trim() === name) {
+      try { return decodeURIComponent(part.slice(separator + 1).trim()); } catch { return ""; }
+    }
   }
   return "";
 }
 
-function secureRequest(request) {
+export function secureRequest(request) {
   const trustProxy = process.env.TRUST_PROXY_HEADERS === "true";
   const forwarded = trustProxy
     ? String(request.headers?.["x-forwarded-proto"] ?? "").split(",", 1)[0].trim().toLowerCase()
@@ -86,6 +89,7 @@ export function createUserAuthenticator(database, {
   sessionTtlMs = Number.parseInt(process.env.AUTH_SESSION_TTL_MS ?? String(12 * 60 * 60 * 1000), 10),
   attemptWindowMs = 15 * 60 * 1000,
   maximumAttempts = 5,
+  mfa,
   now = () => Date.now(),
   tokenFactory = () => randomBytes(32).toString("base64url")
 } = {}) {
@@ -106,7 +110,7 @@ export function createUserAuthenticator(database, {
       if (enabled && !database.enabled) throw new Error("authenticate ist aktiviert, aber DATABASE_URL fehlt.");
     },
 
-    async authenticate(username, password, request) {
+    async authenticate(username, password, request, code) {
       cleanupAttempts();
       const key = requestKey(request, username);
       const timestamp = now();
@@ -121,7 +125,7 @@ export function createUserAuthenticator(database, {
       const user = usernamePattern.test(String(username ?? "")) ? await database.findUserByUsername(username) : null;
       const passwordHash = user?.passwordHash ?? await (dummyPasswordHash ??= hashPassword(randomBytes(24).toString("base64url")));
       const valid = await verifyPassword(password, passwordHash);
-      if (!valid) {
+      if (!valid || !user) {
         let rateLimit = { blocked: false, retryAfterSeconds: 0 };
         if (database.enabled) {
           rateLimit = await database.recordLoginFailure(key, { maximumAttempts, windowMs: attemptWindowMs });
@@ -136,10 +140,24 @@ export function createUserAuthenticator(database, {
         });
         return { ok: false, rateLimited: rateLimit.blocked, retryAfterSeconds: rateLimit.retryAfterSeconds };
       }
+      const token = tokenFactory();
+      const session = { tokenHash: digest(token), userId: user.id, expiresAt: new Date(timestamp + sessionTtlMs) };
+      if (user.mfaSecret) {
+        const limit = await mfaLimit(database, user.id, timestamp);
+        if (limit.rateLimited) return { ok: false, ...limit };
+        if (code === undefined) return { ok: false, mfaRequired: true };
+        const proof = secureRequest(request) && mfa?.verify(user, code);
+        if (!proof || !await database.createLocalUserSession(user, proof, session)) {
+          await database.recordAudit?.({ actor: user.username, action: "auth.mfa_failed", targetType: "user", targetId: String(user.id),
+            remoteAddress: request.socket?.remoteAddress ?? "" });
+          return { ok: false, mfaRequired: true, invalidCode: true, ...await mfaFailure(database, user.id) };
+        }
+        await database.clearLoginAttempt(mfaAttemptKey(user.id));
+      } else if (database.createLocalUserSession) {
+        if (!await database.createLocalUserSession(user, null, session)) return { ok: false };
+      } else await database.createUserSession(session);
       attempts.delete(key);
       await database.clearLoginAttempt?.(key);
-      const token = tokenFactory();
-      await database.createUserSession({ tokenHash: digest(token), userId: user.id, expiresAt: new Date(timestamp + sessionTtlMs) });
       await database.recordAudit?.({
         actor: user.username, action: "auth.login", targetType: "user", targetId: String(user.id),
         remoteAddress: request.socket?.remoteAddress ?? ""
@@ -147,10 +165,12 @@ export function createUserAuthenticator(database, {
       return { ok: true, token, user: { id: user.id, username: user.username, displayName: user.displayName, role: user.role } };
     },
 
-    async startSession(user) {
+    async startSession(user, { maxTtlMs = sessionTtlMs, oidcPolicy } = {}) {
       const token = tokenFactory();
-      await database.createUserSession({ tokenHash: digest(token), userId: user.id, expiresAt: new Date(now() + sessionTtlMs) });
-      return { token, user: { id: user.id, username: user.username, displayName: user.displayName, role: user.role } };
+      const ttlMs = Math.min(maxTtlMs, sessionTtlMs);
+      await database.createUserSession({ tokenHash: digest(token), userId: user.id, expiresAt: new Date(now() + ttlMs),
+        ...(oidcPolicy ? { oidcPolicy } : {}) });
+      return { token, ttlMs, user: { id: user.id, username: user.username, displayName: user.displayName, role: user.role } };
     },
 
     async user(request) {
@@ -163,8 +183,13 @@ export function createUserAuthenticator(database, {
       if (token) await database.deleteUserSession(digest(token));
     },
 
-    sessionCookie(token, request) {
-      const maxAge = Math.max(1, Math.floor(sessionTtlMs / 1000));
+    sessionKey(request) {
+      const token = cookieValue(request, cookieName);
+      return token ? digest(token) : "";
+    },
+
+    sessionCookie(token, request, ttlMs = sessionTtlMs) {
+      const maxAge = Math.max(1, Math.floor(ttlMs / 1000));
       return `${cookieName}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secureRequest(request) ? "; Secure" : ""}`;
     },
 

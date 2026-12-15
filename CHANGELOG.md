@@ -2,6 +2,19 @@
 
 All notable changes to Scope are documented here. Versions follow semantic versioning.
 
+## Unreleased
+
+## 1.3.0 - 2026-12-15
+
+- Add opt-in, provider-neutral OIDC sign-in alongside local login. Map explicitly configured groups to Viewer or Operator without linking or elevating local accounts.
+- Optionally map a separate OIDC group to Admin without requiring an MFA claim in Scope. Preserve the last active local administrator for recovery.
+- Add an opt-in, read-only guest dashboard using regular service cards without status or details, with inventory-based visibility and optional direct links.
+- Let administrators switch between personal and shared guest layouts directly in Services and use familiar card controls, filters and a preview before publishing.
+- Add opt-in authenticator-based MFA for local accounts, with a locally generated setup QR code, single-use recovery codes and session revocation when MFA changes.
+- Show active Scope sessions for the signed-in account and let users revoke other sessions from Settings.
+- Add explicit Inventory-based Operator permissions for remote sessions, Discovery, diagnostics, agents, notifications and maintenance. Keep security history and full Inventory export exclusive to administrators.
+- Add filters for local sign-ins, OpenID Connect and failed attempts to the Audit log, with timestamps formatted in the selected UI language.
+
 ## 1.2.1 - 2026-12-04
 
 ### Improved

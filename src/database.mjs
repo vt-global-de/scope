@@ -39,6 +39,8 @@ function disabledDatabase() {
     async createInitialUser() { throw new Error("Benutzerkonten benötigen PostgreSQL."); },
     async createUser() { throw new Error("Benutzerkonten benötigen PostgreSQL."); },
     async findUserByUsername() { return null; },
+    async upsertOidcUser() { throw new Error("SSO accounts require PostgreSQL."); },
+    async revokeOidcSessions() {},
     async userExists() { return false; },
     async listUsers() { return []; },
     async updateUserPassword() {},
@@ -49,6 +51,8 @@ function disabledDatabase() {
     async deleteExpiredUserSessions() {},
     async getUserPreferences() { return {}; },
     async setUserPreferences() { throw new Error("Benutzereinstellungen benötigen PostgreSQL."); },
+    async getGuestLayout() { return []; },
+    async setGuestLayout() { throw new Error("Das Gastlayout benötigt PostgreSQL."); },
     async getNotificationChannelStates() { return {}; },
     async setNotificationChannelEnabled() { throw new Error("Benachrichtigungseinstellungen benötigen PostgreSQL."); },
     async getLoginAttempt() { return null; },
@@ -56,6 +60,7 @@ function disabledDatabase() {
     async clearLoginAttempt() {},
     async recordAudit() {},
     async auditHistory() { return []; },
+    async loginHistory() { return []; },
     async createAgentEnrollment() { throw new Error("Scope Agents require PostgreSQL."); },
     async consumeAgentEnrollment() { return null; },
     async findAgentByCredential() { return null; },
@@ -381,39 +386,112 @@ export function createDatabase(databaseUrl = process.env.DATABASE_URL) {
     },
     async findUserByUsername(username) {
       const [row] = await sql`
-        SELECT id, username, display_name, password_hash, role
-        FROM app_user WHERE LOWER(username) = LOWER(${username}) AND active = TRUE
+        SELECT id, username, display_name, password_hash, role, mfa_secret
+        FROM app_user WHERE LOWER(username) = LOWER(${username}) AND active = TRUE AND oidc_issuer IS NULL
       `;
-      return row ? { id: row.id, username: row.username, displayName: row.display_name, passwordHash: row.password_hash, role: row.role } : null;
+      return row ? { id: row.id, username: row.username, displayName: row.display_name, passwordHash: row.password_hash, role: row.role, mfaSecret: row.mfa_secret } : null;
+    },
+    async upsertOidcUser({ issuer, subject, username, displayName, role }) {
+      const row = await sql.begin(async (transaction) => {
+        const [created] = await transaction`
+          INSERT INTO app_user (oidc_issuer, oidc_subject, username, display_name, password_hash, role)
+          VALUES (${issuer}, ${subject}, ${username}, ${displayName}, 'oidc', ${role})
+          ON CONFLICT (oidc_issuer, oidc_subject) DO NOTHING
+          RETURNING id, username, display_name, role
+        `;
+        if (created) return created;
+        const [current] = await transaction`
+          SELECT id, role, active FROM app_user WHERE oidc_issuer = ${issuer} AND oidc_subject = ${subject} FOR UPDATE
+        `;
+        if (!current?.active) return null;
+        if (current.role !== role) await transaction`DELETE FROM user_session WHERE user_id = ${current.id}`;
+        const [updated] = await transaction`
+          UPDATE app_user SET display_name = ${displayName}, role = ${role}, updated_at = NOW()
+          WHERE id = ${current.id}
+          RETURNING id, username, display_name, role
+        `;
+        return updated;
+      });
+      return row ? { id: row.id, username: row.username, displayName: row.display_name, role: row.role } : null;
+    },
+    async revokeOidcSessions({ issuer, subject }) {
+      await sql`DELETE FROM user_session session USING app_user account WHERE session.user_id = account.id
+        AND account.oidc_issuer = ${issuer} AND account.oidc_subject = ${subject}`;
     },
     async userExists(username) {
       const [row] = await sql`SELECT EXISTS(SELECT 1 FROM app_user WHERE LOWER(username) = LOWER(${username})) AS exists`;
       return row.exists;
     },
     async listUsers() {
-      const rows = await sql`SELECT id, username, display_name, role, active, created_at FROM app_user ORDER BY username`;
+      const rows = await sql`SELECT id, username, display_name, role, active, created_at, oidc_issuer FROM app_user ORDER BY username`;
       return rows.map((row) => ({
         id: row.id, username: row.username, displayName: row.display_name,
-        role: row.role, active: row.active, createdAt: row.created_at.toISOString()
+        role: row.role, active: row.active, createdAt: row.created_at.toISOString(), authMethod: row.oidc_issuer ? "oidc" : "local"
       }));
     },
     async updateUserPassword(userId, passwordHash) {
       await sql.begin(async (transaction) => {
-        await transaction`UPDATE app_user SET password_hash = ${passwordHash}, updated_at = NOW() WHERE id = ${userId}`;
+        await transaction`UPDATE app_user SET password_hash = ${passwordHash}, updated_at = NOW() WHERE id = ${userId} AND oidc_issuer IS NULL`;
         await transaction`DELETE FROM user_session WHERE user_id = ${userId}`;
       });
     },
     async setUserActive(userId, active) {
-      await sql.begin(async (transaction) => {
+      return sql.begin(async (transaction) => {
+        await transaction`SELECT pg_advisory_xact_lock(193675)`;
+        const [target] = await transaction`SELECT active, role, oidc_issuer FROM app_user WHERE id = ${userId}`;
+        if (!target) return "not_found";
+        if (!active && target.active && target.role === "admin" && target.oidc_issuer === null) {
+          const [other] = await transaction`SELECT 1 FROM app_user WHERE id <> ${userId}
+            AND active = TRUE AND role = 'admin' AND oidc_issuer IS NULL LIMIT 1`;
+          if (!other) return "last_local_admin";
+        }
         await transaction`UPDATE app_user SET active = ${active}, updated_at = NOW() WHERE id = ${userId}`;
         if (!active) await transaction`DELETE FROM user_session WHERE user_id = ${userId}`;
+        return "updated";
       });
     },
-    async createUserSession({ tokenHash, userId, expiresAt }) {
+    async createUserSession({ tokenHash, userId, expiresAt, oidcPolicy = null }) {
       await sql`
-        INSERT INTO user_session (token_hash, user_id, expires_at)
-        VALUES (${tokenHash}, ${userId}, ${expiresAt})
+        INSERT INTO user_session (token_hash, user_id, expires_at, oidc_policy)
+        VALUES (${tokenHash}, ${userId}, ${expiresAt}, ${oidcPolicy})
       `;
+    },
+    async createLocalUserSession(user, proof, { tokenHash, expiresAt }) {
+      return sql.begin(async (transaction) => {
+        const [account] = await transaction`
+          SELECT password_hash, mfa_secret, mfa_last_step, mfa_recovery_hashes FROM app_user
+          WHERE id = ${user.id} AND active AND oidc_issuer IS NULL FOR UPDATE
+        `;
+        if (!account || account.password_hash !== user.passwordHash || account.mfa_secret !== user.mfaSecret) return false;
+        if (account.mfa_secret) {
+          if (proof?.recoveryHash && account.mfa_recovery_hashes.includes(proof.recoveryHash)) {
+            await transaction`UPDATE app_user SET mfa_recovery_hashes = mfa_recovery_hashes - ${proof.recoveryHash}::text WHERE id = ${user.id}`;
+          } else if (Number.isSafeInteger(proof?.step) && proof.step > Number(account.mfa_last_step ?? -1)) {
+            await transaction`UPDATE app_user SET mfa_last_step = ${proof.step} WHERE id = ${user.id}`;
+          } else return false;
+        }
+        await transaction`INSERT INTO user_session (token_hash, user_id, expires_at) VALUES (${tokenHash}, ${user.id}, ${expiresAt})`;
+        return true;
+      });
+    },
+    async changeUserMfa(user, session, enrollment, proof = null) {
+      return sql.begin(async (transaction) => {
+        const [account] = await transaction`
+          SELECT password_hash, mfa_secret, mfa_last_step, mfa_recovery_hashes FROM app_user
+          WHERE id = ${user.id} AND active AND oidc_issuer IS NULL AND EXISTS (
+            SELECT 1 FROM user_session WHERE token_hash = ${session} AND user_id = app_user.id AND expires_at > NOW()
+          ) FOR UPDATE
+        `;
+        if (!account || account.password_hash !== user.passwordHash || account.mfa_secret !== user.mfaSecret) return false;
+        const validRecovery = proof?.recoveryHash && account.mfa_recovery_hashes.includes(proof.recoveryHash);
+        const validStep = Number.isSafeInteger(proof?.step) && proof.step > Number(account.mfa_last_step ?? -1);
+        if (enrollment ? account.mfa_secret !== null : !account.mfa_secret || !(validRecovery || validStep)) return false;
+        await transaction`UPDATE app_user SET mfa_secret = ${enrollment?.sealed ?? null},
+          mfa_last_step = ${enrollment?.step ?? null}, mfa_recovery_hashes = ${transaction.json(enrollment?.hashes ?? [])}
+          WHERE id = ${user.id}`;
+        await transaction`DELETE FROM user_session WHERE user_id = ${user.id}`;
+        return true;
+      });
     },
     async findUserBySession(tokenHash) {
       const [row] = await sql`
@@ -424,16 +502,28 @@ export function createDatabase(databaseUrl = process.env.DATABASE_URL) {
           AND session.user_id = account.id
           AND session.expires_at > NOW()
           AND account.active = TRUE
-        RETURNING account.id, account.username, account.display_name, account.role, session.expires_at
+        RETURNING account.id, account.username, account.display_name, account.role, account.oidc_issuer, session.expires_at, session.oidc_policy
       `;
       if (!row) await sql`DELETE FROM user_session WHERE token_hash = ${tokenHash}`;
       return row ? {
         id: row.id, username: row.username, displayName: row.display_name,
-        role: row.role, expiresAt: row.expires_at.toISOString()
+        role: row.role, expiresAt: row.expires_at.toISOString(), oidcIssuer: row.oidc_issuer, oidcPolicy: row.oidc_policy
       } : null;
     },
     async deleteUserSession(tokenHash) {
       await sql`DELETE FROM user_session WHERE token_hash = ${tokenHash}`;
+    },
+    async listOwnSessions(userId, currentTokenHash) {
+      const rows = await sql`SELECT public_id, created_at, last_seen_at, expires_at, token_hash = ${currentTokenHash} AS current
+        FROM user_session WHERE user_id = ${userId} AND expires_at > NOW()
+        ORDER BY current DESC, last_seen_at DESC LIMIT 100`;
+      return rows.map((row) => ({ id: row.public_id, current: row.current, createdAt: row.created_at.toISOString(),
+        lastSeenAt: row.last_seen_at.toISOString(), expiresAt: row.expires_at.toISOString() }));
+    },
+    async revokeOwnOtherSession(userId, publicId, currentTokenHash) {
+      const rows = await sql`DELETE FROM user_session WHERE user_id = ${userId} AND public_id = ${publicId}
+        AND token_hash <> ${currentTokenHash} AND expires_at > NOW() RETURNING public_id`;
+      return rows.length > 0;
     },
     async deleteExpiredUserSessions() {
       await sql`DELETE FROM user_session WHERE expires_at <= NOW()`;
@@ -450,6 +540,16 @@ export function createDatabase(databaseUrl = process.env.DATABASE_URL) {
         RETURNING preferences
       `;
       return row.preferences;
+    },
+    async getGuestLayout() {
+      const [row] = await sql`SELECT cards FROM guest_dashboard_layout WHERE singleton = 1`;
+      return row?.cards ?? [];
+    },
+    async setGuestLayout(cards) {
+      await sql`
+        INSERT INTO guest_dashboard_layout (singleton, cards) VALUES (1, ${sql.json(cards)})
+        ON CONFLICT (singleton) DO UPDATE SET cards = EXCLUDED.cards, updated_at = NOW()
+      `;
     },
     async getNotificationChannelStates(channelIds = []) {
       const requested = new Set(channelIds);
@@ -531,6 +631,25 @@ export function createDatabase(databaseUrl = process.env.DATABASE_URL) {
         targetId: row.target_id, detail: row.detail, remoteAddress: row.remote_address,
         occurredAt: row.occurred_at.toISOString()
       }));
+    },
+    async loginHistory({ filter = "all", limit = 50 } = {}) {
+      const filters = {
+        all: ["auth.login", "auth.login_failed", "auth.mfa_failed", "auth.oidc_login", "auth.oidc_failed"],
+        local: ["auth.login", "auth.login_failed", "auth.mfa_failed"],
+        oidc: ["auth.oidc_login", "auth.oidc_failed"],
+        failed: ["auth.login_failed", "auth.mfa_failed", "auth.oidc_failed"]
+      };
+      const actions = Object.hasOwn(filters, filter) ? filters[filter] : filters.all;
+      const safeLimit = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 50));
+      const rows = await sql`
+        SELECT event.actor, event.action, event.remote_address, event.occurred_at,
+          COALESCE(event.detail->>'displayName', account.display_name, event.actor) AS display_name
+        FROM audit_event event LEFT JOIN app_user account ON event.action = 'auth.oidc_login' AND account.username = event.actor
+        WHERE event.action IN ${sql(actions)}
+        ORDER BY event.occurred_at DESC, event.id DESC LIMIT ${safeLimit}
+      `;
+      return rows.map((row) => ({ actor: row.actor, displayName: row.display_name, action: row.action, remoteAddress: row.remote_address,
+        occurredAt: row.occurred_at.toISOString() }));
     },
     async createAgentEnrollment({ tokenHash, name, expiresAt, createdBy }) {
       await sql`DELETE FROM agent_enrollment WHERE expires_at < NOW()`;
@@ -758,15 +877,19 @@ export function createDatabase(databaseUrl = process.env.DATABASE_URL) {
       const rows = await sql`DELETE FROM maintenance_window WHERE id = ${id} RETURNING id`;
       return rows.length > 0;
     },
-    async resetAdminAccount({ username, displayName, passwordHash }) {
+    async resetAdminAccount({ username, displayName, passwordHash, resetMfa = false }) {
       return sql.begin(async (transaction) => {
         const [row] = await transaction`
           INSERT INTO app_user (username, display_name, password_hash, role, active)
           VALUES (${username}, ${displayName}, ${passwordHash}, 'admin', TRUE)
           ON CONFLICT (username) DO UPDATE SET display_name = EXCLUDED.display_name,
             password_hash = EXCLUDED.password_hash, role = 'admin', active = TRUE, updated_at = NOW()
+            WHERE app_user.oidc_issuer IS NULL
           RETURNING id, username
         `;
+        if (!row) throw new Error("Für die lokale Wiederherstellung ist ein lokaler Benutzername erforderlich.");
+        if (resetMfa) await transaction`UPDATE app_user SET mfa_secret = NULL, mfa_last_step = NULL,
+          mfa_recovery_hashes = '[]'::jsonb WHERE id = ${row.id}`;
         await transaction`DELETE FROM user_session WHERE user_id = ${row.id}`;
         return row;
       });

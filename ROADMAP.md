@@ -67,21 +67,29 @@ An agent is required only for checks or local signals that explicitly run throug
 - Explain service, server and notification totals directly in the overview.
 - Ship updated Alpine BusyBox packages in both images.
 
-## 1.3 — Identity and access · Planned
+## 1.3.0 — Identity and access · Shipped
 
 Goal: integrate Scope with established identity systems and make access policy clearer as installations grow.
 
-- OIDC and LDAP integration with a documented external-authentication model.
-- Stronger multi-factor authentication options for local accounts.
-- More granular permissions for administration, remote access, Discovery, agents and notification operations.
+- Support provider-neutral OIDC as the external sign-in method, using Authentik for live acceptance testing.
+- Optional authenticator-app MFA (TOTP) for local accounts, with single-use recovery codes and existing sessions revoked when MFA changes.
+- Allow explicit Inventory-based Operator permissions for remote access, Discovery, diagnostics, agents, notifications and maintenance. Keep account administration and the full Inventory export with admins.
 - Session visibility, revocation and clearer login history.
 - Map external groups to Scope roles without turning the external identity provider into a hard dependency for local recovery.
 - Apply the same auditable authorization model to direct and agent-assisted operations.
 
+### SSO implementation order
+
+- Start with one optional OpenID Connect provider and an explicit **Sign in with SSO** action, alongside the local sign-in and independent local recovery. Do not treat reverse-proxy identity headers as an OIDC login.
+- Use Authorization Code with PKCE (S256), browser-bound one-time state and nonce. Identify external accounts by issuer and subject, never by a matching email address or username. Do not link or elevate an existing local account implicitly.
+- Require an explicit external access policy and reuse Scope's own session and authorization checks. Only the explicitly mapped OIDC group grants Admin; leave MFA policy to the identity provider and keep the local recovery account active. Test denied groups, an unavailable provider, and session revocation before enabling SSO outside development.
+- Keep SSO policy in deployment configuration and guest access in the inventory. Use the sign-in history to review recent local and OIDC attempts without exposing provider secrets.
+
 ### Optional guest service view
 
-- Evaluate an inventory-driven, read-only landing view for unauthenticated visitors. Keep it off by default, even with authentication enabled, and require an explicit list of services to show. An empty list exposes nothing.
-- Guests are anonymous, not signed-in Viewers. Expose only selected service names and coarse availability by default, with links only when explicitly shared. Do not expose server or Docker details, notifications, administration, remote sessions, or the full inventory or its APIs.
+- Provide an inventory-driven, read-only dashboard for unauthenticated visitors. Keep it off by default and share only services explicitly marked in their existing inventory entries or defaults.
+- Guests are anonymous, not signed-in Viewers. Show selected services using the regular card design without status or details, and include links only when explicitly shared. Do not expose server or Docker details, notifications, administration, remote sessions, or the full inventory or its APIs.
+- Let administrators switch between personal and shared guest layouts, filter and preview cards in Services, and publish one shared layout per instance. Keep service visibility in the inventory and presentation in PostgreSQL.
 - Enforce guest access at the server, not just by hiding navigation. Keep an explicit sign-in for private views. An existing OIDC session can make that sign-in seamless without assigning a role to an unidentified visitor.
 
 ## 1.4 — Alerting and operations · Planned

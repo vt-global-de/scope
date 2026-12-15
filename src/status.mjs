@@ -124,14 +124,9 @@ export function checkTcp(hostname, port, { timeoutMs = 4000, connectImpl = tcpCo
 
 export function createStatusChecker(getConfig, options = {}) {
   const ttlMs = options.ttlMs ?? 60000;
-  let cachedResults;
-  let cachedAt = 0;
-  let cachedSignature = "";
-  let pendingCheck;
-
-  return async function getStatuses() {
-    const config = await getConfig();
-    const targets = config.groups.flatMap((group, groupIndex) =>
+  let cached;
+  let pending;
+  const targetsFor = (config) => config.groups.flatMap((group, groupIndex) =>
       getDashboardPanels(group).flatMap((panel, panelIndex) =>
         panel.items.map((item, itemIndex) => ({
           id: `${group.id ?? groupIndex}:${item.id ?? item.url}`,
@@ -150,16 +145,19 @@ export function createStatusChecker(getConfig, options = {}) {
         }))
       )
     );
-    const signature = JSON.stringify(targets.map(({ url, rejectUnauthorized, health, agent }) => ({ url, rejectUnauthorized, health, agent })));
+  const signatureFor = (targets) => JSON.stringify(targets);
+
+  async function getStatuses() {
+    const targets = targetsFor(await getConfig());
+    const signature = signatureFor(targets);
     const now = Date.now();
     const effectiveTtlMs = targets.some((target) => target.agent) ? Math.min(ttlMs, 5000) : ttlMs;
 
-    if (cachedResults && signature === cachedSignature && now - cachedAt < effectiveTtlMs) {
-      return cachedResults;
+    if (cached?.signature === signature && now - cached.at < effectiveTtlMs) {
+      return cached.results;
     }
-    if (pendingCheck && signature === cachedSignature) return pendingCheck;
+    if (pending?.signature === signature) return pending.check;
 
-    cachedSignature = signature;
     const currentCheck = mapWithConcurrency(targets, options.concurrency ?? 8,
       async ({ id, name, groupIndex, panelIndex, itemIndex, url, rejectUnauthorized, health, agent }) => {
         let result;
@@ -184,17 +182,18 @@ export function createStatusChecker(getConfig, options = {}) {
         }
         return { id, name, groupIndex, panelIndex, itemIndex, ...result };
       });
-    pendingCheck = currentCheck;
+    pending = { signature, check: currentCheck };
 
     try {
       const results = await currentCheck;
-      if (signature === cachedSignature) {
-        cachedResults = results;
-        cachedAt = Date.now();
+      if (pending?.check === currentCheck) {
+        cached = { signature, results, at: Date.now() };
       }
       return results;
     } finally {
-      if (pendingCheck === currentCheck) pendingCheck = undefined;
+      if (pending?.check === currentCheck) pending = undefined;
     }
-  };
+  }
+
+  return getStatuses;
 }

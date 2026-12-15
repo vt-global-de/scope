@@ -1,11 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkUrl, classifyHttpStatus, parseHttpUrl } from "../src/status.mjs";
+import { checkUrl, classifyHttpStatus, createStatusChecker, parseHttpUrl } from "../src/status.mjs";
 
 test("accepts only HTTP URLs", () => {
   assert.equal(parseHttpUrl("https://example.com").hostname, "example.com");
   assert.equal(parseHttpUrl("javascript:alert(1)"), null);
   assert.equal(parseHttpUrl(""), null);
+});
+
+test("reuses health results until the target identity changes", async () => {
+  const service = { id: "website", name: "Website", url: "https://example.test" };
+  const config = { groups: [{ id: "public", items: [service] }] };
+  let requests = 0;
+  const getStatuses = createStatusChecker(async () => config, {
+    fetchImpl: async () => { requests++; return { status: 200 }; }
+  });
+  const first = await getStatuses();
+  assert.equal(first[0].status, "up");
+  assert.strictEqual(await getStatuses(), first);
+  assert.equal(requests, 1);
+  service.id = "new-website";
+  assert.equal((await getStatuses())[0].id, "public:new-website");
+  assert.equal(requests, 2);
 });
 
 test("classifies HTTP responses", () => {

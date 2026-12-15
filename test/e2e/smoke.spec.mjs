@@ -74,7 +74,9 @@ test("explains overview totals without leaving the dashboard", async ({ page }) 
     const meta = await response.json();
     await route.fulfill({ response, json: { ...meta, capabilities: { ...meta.capabilities, certificates: true, notifications: true } } });
   });
-  await page.route("**/api/account", (route) => route.fulfill({ json: { user: { username: "test-admin", role: "admin" } } }));
+  await page.route("**/api/account", (route) => route.fulfill({ json: {
+    user: { username: "test-operator", role: "operator", permissions: ["notifications.manage"] }
+  } }));
   let confirmedProblems = true;
   const targets = [
     { id: "reachable", name: "Reachable service", certificates: true },
@@ -147,6 +149,7 @@ test("explains overview totals without leaving the dashboard", async ({ page }) 
   await expect(page.locator("#overview-issues")).toContainText("Pending targets: 2");
   await notifications.getByRole("link").click();
   const deliveryToggle = page.locator("#notifications-view .insight-card").filter({ hasText: "Ready channel" }).getByRole("switch");
+  await expect(page.locator("#notifications-view").getByRole("button", { name: "Send test notification" })).toHaveCount(0);
   await deliveryToggle.uncheck();
   await expect(notifications.locator(".overview-module-value")).toHaveText("0/3");
   await deliveryToggle.check();

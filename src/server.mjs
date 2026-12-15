@@ -8,12 +8,14 @@ import { createAgentService } from "./agents.mjs";
 import { buildAgentTasks, createAgentResultReader } from "./agent-tasks.mjs";
 import { createDatabase } from "./database.mjs";
 import { createDnsChecker } from "./dns-checks.mjs";
+import { guestViewEnabled } from "./guest-services.mjs";
+import { applyGuestLayout, createGuestLayoutReader, guestAreas, validateGuestLayout } from "./guest-layout.mjs";
 import { createCachedLookup } from "./dns-cache.mjs";
 import { diagnoseServer, diagnoseUrl } from "./diagnostics.mjs";
 import { createDiscoveryManager, discoveryProviderDependencies } from "./discovery.mjs";
 import { mergeInventoryYaml, orderServiceFields, prepareDiscoveredService } from "./discovery-export.mjs";
 import {
-  categoryIdentifier, createInventoryConfigStore, inventoryCapabilities, inventoryCertificates, inventoryDnsChecks,
+  categoryIdentifier, createGuestServices, createInventoryConfigStore, inventoryCapabilities, inventoryCertificates, inventoryDnsChecks,
   toServersConfig, toServicesConfig
 } from "./inventory-config.mjs";
 import { createMonitoringCollector } from "./monitoring.mjs";
@@ -23,8 +25,13 @@ import { createNotificationDispatcher } from "./notification-dispatcher.mjs";
 import { publicNotificationChannels, resolveNotificationChannel } from "./notifications-config.mjs";
 import { sendTestNotification } from "./notifications.mjs";
 import {
-  createUserAuthenticator, hashPassword, sanitizePreferences, validateAccountCredentials, verifyPassword
+  createOidcFlow, expiredOidcCookie, oidcCallbackPath, oidcSessionTtlMs, oidcStartPath, readOidcSettings
+} from "./oidc-auth.mjs";
+import {
+  createUserAuthenticator, hashPassword, sanitizePreferences, secureRequest, validateAccountCredentials, verifyPassword
 } from "./user-auth.mjs";
+import { createLocalMfa, mfaAttemptKey, mfaFailure, mfaLimit } from "./local-mfa.mjs";
+import { effectivePermissions } from "./access-policy.mjs";
 import { resolveConnection, toPublicConnection } from "./remote-config.mjs";
 import { createRemoteSessionManager } from "./remote-sessions.mjs";
 import { checkRemoteConnection, createRemoteStatusChecker } from "./remote-status.mjs";
@@ -100,7 +107,15 @@ const getAgentResult = createAgentResultReader(database, {
 });
 const notificationIcon = createNotificationIconPng();
 const notificationDispatcher = createNotificationDispatcher({ database, getInventory, instanceUrl });
-const userAuthenticator = createUserAuthenticator(database);
+const localMfa = createLocalMfa();
+const userAuthenticator = createUserAuthenticator(database, { mfa: localMfa });
+let oidcSettings;
+try {
+  oidcSettings = readOidcSettings();
+} catch (error) {
+  console.warn(`OIDC ist deaktiviert: ${error.message}`);
+}
+const oidcFlow = oidcSettings && createOidcFlow(oidcSettings);
 const metrics = createMetricsRegistry({ version: packageInfo.version });
 
 async function recordAgentAudit(event) {
@@ -114,6 +129,12 @@ async function recordAgentAudit(event) {
 let shuttingDown = false;
 let startupFailure;
 const checkConcurrency = Number.parseInt(process.env.STATUS_CHECK_CONCURRENCY ?? "8", 10);
+const configuredHistoryIntervalMs = Number.parseInt(process.env.STATUS_HISTORY_INTERVAL_MS ?? "60000", 10);
+const historyIntervalMs = Number.isInteger(configuredHistoryIntervalMs)
+  ? Math.max(15000, configuredHistoryIntervalMs)
+  : 60000;
+const historyJitterMs = Math.max(0, Number.parseInt(process.env.STATUS_HISTORY_JITTER_MS ?? "5000", 10) || 0);
+const statusTtlMs = Number.parseInt(process.env.STATUS_CACHE_TTL_MS ?? "60000", 10);
 const cachedLookup = createCachedLookup({
   ttlMs: Number.parseInt(process.env.DNS_LOOKUP_CACHE_TTL_MS ?? "300000", 10)
 });
@@ -125,11 +146,19 @@ const sessions = createRemoteSessionManager({
 });
 const getStatuses = createStatusChecker(getConfig, {
   timeoutMs: Number.parseInt(process.env.STATUS_CHECK_TIMEOUT_MS ?? "4000", 10),
-  ttlMs: Number.parseInt(process.env.STATUS_CACHE_TTL_MS ?? "60000", 10),
+  ttlMs: statusTtlMs,
   concurrency: checkConcurrency,
   lookup: cachedLookup,
   agentResult: getAgentResult
 });
+const guestSnapshots = new WeakMap();
+const guestLayout = createGuestLayoutReader(() => database.getGuestLayout());
+function guestServiceSnapshot(inventory) {
+  if (!guestSnapshots.has(inventory)) {
+    guestSnapshots.set(inventory, inventoryCapabilities(inventory).services ? createGuestServices(inventory) : []);
+  }
+  return guestSnapshots.get(inventory);
+}
 const remoteStatusOptions = {
   timeoutMs: Number.parseInt(process.env.REMOTE_STATUS_CHECK_TIMEOUT_MS ?? "3000", 10),
   concurrency: checkConcurrency,
@@ -367,9 +396,13 @@ export function requestOriginAllowed(request, publicUrl = instanceUrl) {
   try { return new URL(origin).origin === target; } catch { return false; }
 }
 
-function requireMetricsAccess(request) {
+async function requireMetricsAccess(request) {
   const expected = process.env.METRICS_BEARER_TOKEN;
-  if (!expected) return;
+  if (!expected) {
+    const inventory = await getValidatedInventory().catch(() => null);
+    if (inventory && !guestViewEnabled(inventory)) return;
+    throw new HttpError(401, "Metrik-Zugriff verweigert.");
+  }
   if (request.headers.authorization !== `Bearer ${expected}`) throw new HttpError(401, "Metrik-Zugriff verweigert.");
 }
 
@@ -397,11 +430,18 @@ async function readJson(request, maximumBytes = 4096) {
 
 async function authenticatedUser(request) {
   if (request.scopeUser !== undefined) return request.scopeUser;
-  request.scopeUser = await userAuthenticator.user(request);
+  const user = await userAuthenticator.user(request);
+  request.scopeUser = user?.oidcIssuer && (!oidcSettings || user.oidcIssuer !== oidcSettings.issuerIdentifier
+    || user.oidcPolicy !== `${oidcSettings.policy}:${user.role}` || (await getInventory()).authenticate !== true) ? null : user;
   return request.scopeUser;
 }
 
 async function getRequestUser(request) {
+  if ((await getInventory()).authenticate === true) {
+    const user = await authenticatedUser(request);
+    if (user) return user.username;
+    throw new HttpError(401, "Anmeldung erforderlich.");
+  }
   const value = request.headers[userHeader];
   const username = Array.isArray(value) ? value[0] : value;
   if (typeof username === "string" && username.trim()) return username.trim();
@@ -430,7 +470,7 @@ async function launchConnection(connectionId, request) {
   await database.recordLaunch({ connectionId, username, protocol: connection.protocol });
   await database.recordAudit({
     actor: username, action: "remote.launched", targetType: "connection", targetId: connectionId,
-    detail: { protocol: connection.protocol }, remoteAddress: remoteAddress(request)
+    detail: { protocol: connection.protocol, source: "direct" }, remoteAddress: remoteAddress(request)
   });
   metrics.recordRemoteSession();
   return session;
@@ -488,7 +528,7 @@ function resolveStaticFile(pathname) {
   return filePath === publicDir || filePath.startsWith(`${publicDir}${sep}`) ? filePath : null;
 }
 
-async function serveStatic(pathname, response) {
+async function serveStatic(pathname, response, { cacheControl = "public, max-age=300", referrerPolicy = "no-referrer" } = {}) {
   const filePath = resolveStaticFile(pathname);
   if (!filePath) {
     sendJson(response, 403, { error: "Zugriff verweigert" });
@@ -499,9 +539,9 @@ async function serveStatic(pathname, response) {
     const content = await readFile(filePath);
     response.writeHead(200, {
       "Content-Type": mimeTypes[extname(filePath)] ?? "application/octet-stream",
-      "Cache-Control": "public, max-age=300",
+      "Cache-Control": cacheControl,
       "Content-Security-Policy": "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: https:; connect-src 'self' ws: wss:; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
-      "Referrer-Policy": "no-referrer",
+      "Referrer-Policy": referrerPolicy,
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY"
     });
@@ -524,7 +564,7 @@ export function buildServer() {
     try {
       if (request.method === "GET" && url.pathname === "/metrics") {
         if (!metrics.enabled) throw new HttpError(404, "Metriken sind deaktiviert.");
-        requireMetricsAccess(request);
+        await requireMetricsAccess(request);
         sendText(response, 200, metrics.render(), "text/plain; version=0.0.4; charset=utf-8");
         return;
       }
@@ -534,14 +574,14 @@ export function buildServer() {
       }
       if (request.method === "GET" && url.pathname === "/api/config/validation") {
         if (startupFailure) {
-          sendJson(response, 200, { valid: false, file: "PostgreSQL", error: startupFailure });
+          sendJson(response, 200, { valid: false, error: "Scope is unavailable. See the server logs for details." });
           return;
         }
         try {
           await getValidatedInventory();
-          sendJson(response, 200, { valid: true, file: inventoryConfigFile });
-        } catch (error) {
-          sendJson(response, 200, { valid: false, file: inventoryConfigFile, error: error.message });
+          sendJson(response, 200, { valid: true });
+        } catch {
+          sendJson(response, 200, { valid: false, error: "The inventory is invalid. See the server logs or run npm run config:check." });
         }
         return;
       }
@@ -562,7 +602,7 @@ export function buildServer() {
       }
       if (startupFailure) {
         if (["/healthz", "/readyz"].includes(url.pathname)) {
-          sendJson(response, 503, { error: startupFailure });
+          sendJson(response, 503, { error: "Scope wird vorbereitet oder ist nicht verfügbar." });
           return;
         }
         if ((request.method === "GET" || request.method === "HEAD")
@@ -570,7 +610,7 @@ export function buildServer() {
           await serveStatic("/config-error.html", response);
           return;
         }
-        throw new HttpError(503, startupFailure, { expose: true });
+        throw new HttpError(503, "Scope wird vorbereitet oder ist nicht verfügbar.");
       }
       let inventory;
       try {
@@ -581,9 +621,17 @@ export function buildServer() {
           await serveStatic("/config-error.html", response);
           return;
         }
-        throw new HttpError(503, error.message, { expose: true });
+        throw new HttpError(503, "Das Scope-Inventory ist ungültig.", { expose: true });
       }
       const passwordAuthEnabled = inventory.authenticate === true;
+      async function requirePermission(permission, { legacy = false } = {}) {
+        const user = await authenticatedUser(request);
+        if (!passwordAuthEnabled && legacy) return user;
+        if (!effectivePermissions(inventory, user, remoteAccessRole).includes(permission)) {
+          throw new HttpError(403, "Berechtigung für diese Aktion fehlt.");
+        }
+        return user;
+      }
 
       if ((request.method === "GET" || request.method === "HEAD") && ["/healthz", "/readyz"].includes(url.pathname)) {
         if (shuttingDown) throw new HttpError(503, "Scope wird beendet.", { expose: true });
@@ -599,9 +647,69 @@ export function buildServer() {
         sendJson(response, 200, {
           enabled: passwordAuthEnabled,
           setupRequired,
+          oidcEnabled: Boolean(oidcFlow && passwordAuthEnabled && database.enabled && !setupRequired),
+          guestEnabled: guestViewEnabled(inventory),
           title: inventory.title,
           subtitle: inventory.subtitle ?? ""
         });
+        return;
+      }
+      if (url.pathname === oidcStartPath || url.pathname === oidcCallbackPath) {
+        if (!oidcFlow || !passwordAuthEnabled || !database.enabled) throw new HttpError(404, "SSO ist nicht aktiviert.");
+        const isStart = url.pathname === oidcStartPath;
+        const method = isStart ? "POST" : "GET";
+        if (request.method !== method) {
+          response.setHeader("Allow", method);
+          throw new HttpError(405, "Methode nicht erlaubt.");
+        }
+        response.setHeader("Referrer-Policy", "no-referrer");
+        if (isStart && !requestOriginAllowed(request)) throw new HttpError(403, "Cross-Origin-Anfrage wurde abgelehnt.");
+        const existingUser = await authenticatedUser(request);
+        if (existingUser || await database.countUsers() === 0) {
+          redirect(response, existingUser ? "/" : "/login");
+          return;
+        }
+        let failure = "failed";
+        try {
+          if (isStart) {
+            const result = await oidcFlow.start(request.headers.cookie);
+            response.setHeader("Set-Cookie", result.cookie);
+            response.writeHead(303, { Location: result.location, "Cache-Control": "no-store" });
+            response.end();
+            return;
+          }
+          response.setHeader("Set-Cookie", expiredOidcCookie);
+          const identity = await oidcFlow.complete(url.searchParams, request.headers.cookie);
+          const user = identity.role ? await database.upsertOidcUser(identity) : null;
+          if (user) {
+            const session = await userAuthenticator.startSession(user, {
+              maxTtlMs: oidcSessionTtlMs, oidcPolicy: `${oidcSettings.policy}:${user.role}`
+            });
+            await database.recordAudit({
+              actor: user.username, action: "auth.oidc_login", targetType: "user", targetId: String(user.id),
+              detail: { username: user.username, displayName: user.displayName, role: user.role }, remoteAddress: remoteAddress(request)
+            });
+            response.setHeader("Set-Cookie", [expiredOidcCookie, userAuthenticator.sessionCookie(session.token, request, session.ttlMs)]);
+            await serveStatic("/oidc-complete.html", response, { cacheControl: "no-store" });
+            return;
+          }
+          await database.revokeOidcSessions(identity);
+          failure = "denied";
+        } catch (error) {
+          // Provider errors can contain authorization codes and tokens. Log only the reason code.
+          const reason = typeof error.code === "string" && /^[a-z0-9_]{1,60}$/i.test(error.code) ? error.code : "unexpected_error";
+          console.warn(`OIDC-${isStart ? "Start" : "Callback"} fehlgeschlagen: ${reason}`);
+          if (isStart) failure = "unavailable";
+        }
+        if (!isStart) {
+          await database.recordAudit({
+            actor: "oidc", action: "auth.oidc_failed", targetType: "user",
+            detail: { reason: failure }, remoteAddress: remoteAddress(request)
+          }).catch(() => console.warn("OIDC-Audit konnte nicht gespeichert werden."));
+        }
+        response.setHeader("Set-Cookie", expiredOidcCookie);
+        response.writeHead(303, { Location: `/login?oidc=${failure}`, "Cache-Control": "no-store" });
+        response.end();
         return;
       }
       if (request.method === "POST" && url.pathname === "/api/auth/setup") {
@@ -629,10 +737,14 @@ export function buildServer() {
         const body = await readJson(request);
         if (typeof body.username !== "string") throw new HttpError(400, "Benutzername fehlt.");
         if (typeof body.password !== "string") throw new HttpError(400, "Passwort fehlt.");
-        const result = await userAuthenticator.authenticate(body.username, body.password, request);
+        const result = await userAuthenticator.authenticate(body.username, body.password, request, body.code);
         if (result.rateLimited) {
           response.setHeader("Retry-After", String(result.retryAfterSeconds));
           throw new HttpError(429, "Zu viele Anmeldeversuche. Bitte später erneut versuchen.");
+        }
+        if (result.mfaRequired) {
+          sendJson(response, 401, { mfaRequired: true, invalidCode: result.invalidCode === true });
+          return;
         }
         if (!result.ok) throw new HttpError(401, "Passwort ist nicht korrekt.");
         response.setHeader("Set-Cookie", userAuthenticator.sessionCookie(result.token, request));
@@ -682,13 +794,33 @@ export function buildServer() {
         sendJson(response, 200, result);
         return;
       }
+      if (["/guest", "/guest/", "/guest.html", "/api/guest/services"].includes(url.pathname)) {
+        if (!guestViewEnabled(inventory)) throw new HttpError(404, "Gastansicht ist nicht aktiviert.");
+        if (!["GET", "HEAD"].includes(request.method)) {
+          response.setHeader("Allow", "GET, HEAD");
+          throw new HttpError(405, "Die Gastansicht ist schreibgeschützt.");
+        }
+        response.setHeader("X-Robots-Tag", "noindex, nofollow");
+        if (url.pathname === "/api/guest/services") {
+          const services = guestServiceSnapshot(inventory);
+          sendJson(response, 200, { areas: services.length
+            ? guestAreas(services, await guestLayout.read())
+            : [] });
+        } else {
+          await serveStatic("/guest.html", response, { cacheControl: "no-store" });
+        }
+        return;
+      }
       if ((request.method === "GET" || request.method === "HEAD") && ["/login", "/login.html"].includes(url.pathname)) {
         if (!passwordAuthEnabled || await authenticatedUser(request)) redirect(response, "/");
-        else await serveStatic("/login.html", response);
+        // Keep the Origin on a same-origin form POST, without sending a referrer to the IdP.
+        else await serveStatic("/login.html", response, { referrerPolicy: "same-origin" });
         return;
       }
       if ((request.method === "GET" || request.method === "HEAD")
-        && ["/login.css", "/login.js", "/theme-init.js", "/i18n.mjs", "/favicon.svg"].includes(url.pathname)) {
+        && (["/login.css", "/login.js", "/theme-init.js", "/i18n.mjs", "/favicon.svg"].includes(url.pathname)
+          || (guestViewEnabled(inventory) && ["/guest.css", "/guest.js", "/guest-cards.mjs", "/styles.css",
+            "/service-card.mjs", "/card-layout-ui.mjs", "/icons.mjs"].includes(url.pathname)))) {
         await serveStatic(url.pathname, response);
         return;
       }
@@ -698,10 +830,109 @@ export function buildServer() {
         return;
       }
 
+      if (url.pathname === "/api/admin/guest-layout") {
+        const user = await requirePermission("admin.manage");
+        if (!guestViewEnabled(inventory) || !database.enabled || !inventoryCapabilities(inventory).services) {
+          throw new HttpError(404, "Gastansicht ist nicht aktiviert.");
+        }
+        const services = guestServiceSnapshot(inventory);
+        let layout;
+        if (request.method === "GET") {
+          layout = await database.getGuestLayout();
+        } else if (request.method === "PUT") {
+          const body = await readJson(request, 512_000);
+          try { layout = validateGuestLayout(body, services); }
+          catch (error) { throw new HttpError(400, error.message); }
+          await database.setGuestLayout(layout);
+          guestLayout.publish(layout);
+          await database.recordAudit({
+            actor: user.username, action: "guest.layout_updated", targetType: "guest-layout", targetId: "default",
+            detail: { count: layout.length }, remoteAddress: remoteAddress(request)
+          }).catch(() => console.warn("Gastlayout-Audit konnte nicht gespeichert werden."));
+        } else {
+          response.setHeader("Allow", "GET, PUT");
+          throw new HttpError(405, "Methode nicht erlaubt.");
+        }
+        sendJson(response, 200, {
+          cards: applyGuestLayout(services, layout, { includeIds: true }),
+          defaultOrder: services.map(({ id }) => id)
+        });
+        return;
+      }
+
       if (request.method === "GET" && url.pathname === "/api/account") {
         const user = await authenticatedUser(request);
         if (!user) throw new HttpError(404, "Persönliche Konten sind nicht aktiviert.");
-        sendJson(response, 200, { user: { username: user.username, displayName: user.displayName, role: user.role } });
+        sendJson(response, 200, { user: { username: user.username, displayName: user.displayName, role: user.role,
+          authMethod: user.oidcIssuer ? "oidc" : "local", permissions: effectivePermissions(inventory, user, remoteAccessRole) } });
+        return;
+      }
+      if (url.pathname === "/api/account/mfa" || url.pathname === "/api/account/mfa/setup") {
+        const user = await authenticatedUser(request);
+        if (!user || user.oidcIssuer) throw new HttpError(403, "MFA kann hier nur für lokale Konten verwaltet werden.");
+        const account = await database.findUserByUsername(user.username);
+        if (!account || account.id !== user.id) throw new HttpError(403, "Lokales Konto nicht verfügbar.");
+        const available = localMfa.available && secureRequest(request);
+        const setup = url.pathname.endsWith("/setup");
+        if (!setup && request.method === "GET") {
+          sendJson(response, 200, { available, enabled: Boolean(account.mfaSecret) });
+          return;
+        }
+        if (setup ? request.method !== "POST" : !["PUT", "DELETE"].includes(request.method)) {
+          response.setHeader("Allow", setup ? "POST" : "GET, PUT, DELETE");
+          throw new HttpError(405, "Methode nicht erlaubt.");
+        }
+        if (!available) throw new HttpError(403, "Für MFA sind HTTPS und ein MFA-Schlüssel erforderlich.");
+        const enabled = Boolean(account.mfaSecret);
+        const disabling = request.method === "DELETE";
+        if (enabled !== disabling) throw new HttpError(409, "Der MFA-Status hat sich geändert. Lade die Einstellungen neu.");
+        const body = await readJson(request, 4096);
+        const limit = await mfaLimit(database, account.id);
+        if (limit.rateLimited) {
+          response.setHeader("Retry-After", String(limit.retryAfterSeconds));
+          throw new HttpError(429, "Zu viele Versuche.");
+        }
+        async function rejectProof() {
+          const failure = await mfaFailure(database, account.id);
+          if (failure.rateLimited) response.setHeader("Retry-After", String(failure.retryAfterSeconds));
+          throw new HttpError(failure.rateLimited ? 429 : 401, "Passwort oder Sicherheitscode ist ungültig.");
+        }
+        if (typeof body?.password !== "string" || !await verifyPassword(body.password, account.passwordHash)) await rejectProof();
+        const session = userAuthenticator.sessionKey(request);
+        if (setup) {
+          // Use the configured hostname to distinguish environments; never trust a request Host for the issuer.
+          const issuer = instanceUrl ? `Scope (${new URL(instanceUrl).hostname.replaceAll(":", "-")})` : "Scope";
+          sendJson(response, 200, localMfa.enroll(account, session, issuer));
+          return;
+        }
+        const enrollment = disabling ? null : localMfa.confirm(account, session, body.token, body.code);
+        const proof = disabling ? localMfa.verify(account, body.code) : null;
+        if (!(enrollment || proof) || !await database.changeUserMfa(account, session, enrollment, proof)) await rejectProof();
+        await database.clearLoginAttempt(mfaAttemptKey(account.id));
+        await database.recordAudit({
+          actor: user.username, action: disabling ? "auth.mfa_disabled" : "auth.mfa_enabled", targetType: "user",
+          targetId: String(user.id), remoteAddress: remoteAddress(request)
+        }).catch(() => console.warn("MFA-Audit konnte nicht gespeichert werden."));
+        response.setHeader("Set-Cookie", userAuthenticator.expiredCookie(request));
+        sendJson(response, 200, { enabled: !disabling, ...(enrollment ? { recoveryCodes: enrollment.recoveryCodes } : {}) });
+        return;
+      }
+      if (url.pathname === "/api/account/sessions" || url.pathname.startsWith("/api/account/sessions/")) {
+        const user = await authenticatedUser(request);
+        if (!user) throw new HttpError(403, "Persönliche Konten sind nicht aktiviert.");
+        const current = userAuthenticator.sessionKey(request);
+        if (url.pathname === "/api/account/sessions" && request.method === "GET") {
+          sendJson(response, 200, { sessions: await database.listOwnSessions(user.id, current) });
+          return;
+        }
+        const target = /^\/api\/account\/sessions\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.exec(url.pathname);
+        if (!target || request.method !== "DELETE") throw new HttpError(404, "Sitzung nicht gefunden.");
+        if (!await database.revokeOwnOtherSession(user.id, target[1], current)) throw new HttpError(404, "Sitzung nicht gefunden.");
+        await database.recordAudit({
+          actor: user.username, action: "auth.session_revoked", targetType: "session",
+          targetId: target[1], remoteAddress: remoteAddress(request)
+        }).catch(() => console.warn("Sitzungs-Audit konnte nicht gespeichert werden."));
+        sendJson(response, 200, { revoked: true });
         return;
       }
       if (request.method === "GET" && url.pathname === "/api/account/preferences") {
@@ -722,6 +953,7 @@ export function buildServer() {
       if (request.method === "PUT" && url.pathname === "/api/account/password") {
         const user = await authenticatedUser(request);
         if (!user) throw new HttpError(404, "Persönliche Konten sind nicht aktiviert.");
+        if (user.oidcIssuer) throw new HttpError(403, "SSO-Passwörter werden beim Identitätsanbieter verwaltet.");
         const body = await readJson(request);
         const account = await database.findUserByUsername(user.username);
         if (!account || !await verifyPassword(body.currentPassword, account.passwordHash)) {
@@ -736,20 +968,17 @@ export function buildServer() {
         return;
       }
       if (request.method === "GET" && url.pathname === "/api/admin/users") {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        await requirePermission("admin.manage");
         sendJson(response, 200, { users: await database.listUsers() });
         return;
       }
       if (request.method === "GET" && url.pathname === "/api/admin/agents") {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        await requirePermission("agents.view");
         sendJson(response, 200, { agents: await agents.list() });
         return;
       }
       if (request.method === "POST" && url.pathname === "/api/admin/agents/enrollments") {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("agents.manage");
         const body = await readJson(request);
         const enrollment = await agents.createEnrollment({
           name: body.name, expiresInMinutes: body.expiresInMinutes, createdBy: user.username
@@ -763,8 +992,7 @@ export function buildServer() {
       }
       const agentActionMatch = url.pathname.match(/^\/api\/admin\/agents\/([0-9a-f-]{36})\/(rotate|revoke)$/i);
       if (request.method === "POST" && agentActionMatch) {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("agents.manage");
         const [, agentId, action] = agentActionMatch;
         if (action === "rotate") {
           const rotated = await agents.rotate(agentId);
@@ -785,8 +1013,7 @@ export function buildServer() {
       }
       const agentDeleteMatch = url.pathname.match(/^\/api\/admin\/agents\/([0-9a-f-]{36})$/i);
       if (request.method === "DELETE" && agentDeleteMatch) {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("agents.manage");
         const agentId = agentDeleteMatch[1];
         await agents.delete(agentId);
         await recordAgentAudit({
@@ -797,8 +1024,7 @@ export function buildServer() {
         return;
       }
       if (request.method === "POST" && url.pathname === "/api/admin/users") {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("admin.manage");
         const body = await readJson(request);
         const username = String(body.username ?? "");
         try { validateAccountCredentials(username, body.password); }
@@ -817,12 +1043,13 @@ export function buildServer() {
       }
       const userActiveMatch = url.pathname.match(/^\/api\/admin\/users\/(\d+)\/active$/);
       if (request.method === "PUT" && userActiveMatch) {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("admin.manage");
         if (String(user.id) === userActiveMatch[1]) throw new HttpError(409, "Das eigene Konto kann nicht deaktiviert werden.");
         const body = await readJson(request);
         if (typeof body.active !== "boolean") throw new HttpError(400, "active muss true oder false sein.");
-        await database.setUserActive(userActiveMatch[1], body.active);
+        const result = await database.setUserActive(userActiveMatch[1], body.active);
+        if (result === "not_found") throw new HttpError(404, "Benutzerkonto nicht gefunden.");
+        if (result === "last_local_admin") throw new HttpError(409, "Das letzte aktive lokale Administratorkonto muss als Notfallzugang erhalten bleiben.");
         await database.recordAudit({ actor: user.username, action: body.active ? "user.activated" : "user.deactivated", targetType: "user", targetId: userActiveMatch[1], remoteAddress: remoteAddress(request) });
         sendJson(response, 200, { updated: true });
         return;
@@ -832,8 +1059,7 @@ export function buildServer() {
 
       const notificationTestMatch = url.pathname.match(/^\/api\/notifications\/([a-z0-9_-]+)\/test$/);
       if (request.method === "POST" && notificationTestMatch) {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("notifications.test");
         if (!inventoryCapabilities(inventory).notifications) throw new HttpError(404, "Benachrichtigungen sind nicht aktiviert.");
         const channel = resolveNotificationChannel(inventory.menu.notifications, notificationTestMatch[1]);
         if (!channel) throw new HttpError(404, "Benachrichtigungskanal nicht gefunden.");
@@ -857,8 +1083,7 @@ export function buildServer() {
 
       const notificationEnabledMatch = url.pathname.match(/^\/api\/notifications\/([a-z0-9_-]+)\/enabled$/);
       if (request.method === "PUT" && notificationEnabledMatch) {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("notifications.manage");
         if (!inventoryCapabilities(inventory).notifications) throw new HttpError(404, "Benachrichtigungen sind nicht aktiviert.");
         const channel = resolveNotificationChannel(inventory.menu.notifications, notificationEnabledMatch[1]);
         if (!channel) throw new HttpError(404, "Benachrichtigungskanal nicht gefunden.");
@@ -872,19 +1097,12 @@ export function buildServer() {
       }
 
       if (request.method === "POST" && launchMatch) {
-        const localUser = await authenticatedUser(request);
-        if (passwordAuthEnabled && !["admin", "operator"].includes(localUser?.role)) {
-          throw new HttpError(403, "Operatorrechte für Remote-Zugriff erforderlich.");
-        }
-        if (remoteAccessRole === "admin" && localUser?.role !== "admin") {
-          throw new HttpError(403, "Administratorrechte für Remote-Zugriff erforderlich.");
-        }
+        await requirePermission("remote.connect", { legacy: remoteAccessRole !== "admin" });
         sendJson(response, 200, await launchConnection(launchMatch[1], request));
         return;
       }
       if (request.method === "POST" && url.pathname === "/api/inventory/refresh") {
-        const user = await authenticatedUser(request);
-        if (passwordAuthEnabled && user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        await requirePermission("discovery.review", { legacy: true });
         if (!inventoryCapabilities(inventory).inventory) throw new HttpError(404, "Discovery ist nicht konfiguriert.");
         const discovery = await persistDiscovery(await getDiscovery({ refresh: true }));
         sendJson(response, 200, await discoveryPayload(discovery));
@@ -892,8 +1110,7 @@ export function buildServer() {
       }
       const proposalMatch = url.pathname.match(/^\/api\/admin\/discovery-proposals\/(\d+)$/);
       if (request.method === "PUT" && proposalMatch) {
-        const user = await authenticatedUser(request);
-        if (passwordAuthEnabled && user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("discovery.review", { legacy: true });
         const body = await readJson(request);
         if (!["accepted", "rejected"].includes(body.state)) throw new HttpError(400, "Ungültiger Review-Status.");
         const destinations = discoveryDestinations(inventory);
@@ -979,8 +1196,7 @@ export function buildServer() {
         return;
       }
       if (request.method === "POST" && url.pathname === "/api/admin/maintenance") {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("maintenance.manage");
         const body = await readJson(request);
         if (!['service', 'remote', 'monitoring', 'certificate', 'dns'].includes(body.targetType)) throw new HttpError(400, "Ungültiger Zieltyp.");
         if (typeof body.targetId !== "string" || !body.targetId.trim()) throw new HttpError(400, "targetId fehlt.");
@@ -997,8 +1213,7 @@ export function buildServer() {
       }
       const maintenanceMatch = url.pathname.match(/^\/api\/admin\/maintenance\/(\d+)$/);
       if (request.method === "DELETE" && maintenanceMatch) {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("maintenance.manage");
         if (!await database.deleteMaintenanceWindow(maintenanceMatch[1])) throw new HttpError(404, "Wartungsfenster nicht gefunden.");
         await database.recordAudit({ actor: user.username, action: "maintenance.deleted", targetType: "maintenance", targetId: maintenanceMatch[1], remoteAddress: remoteAddress(request) });
         sendJson(response, 200, { deleted: true });
@@ -1023,6 +1238,7 @@ export function buildServer() {
         return;
       }
       if (url.pathname === "/api/meta") {
+        const capabilities = inventoryCapabilities(inventory);
         sendJson(response, 200, {
           name: inventory.title,
           title: inventory.title,
@@ -1046,7 +1262,8 @@ export function buildServer() {
           version: packageInfo.version,
           iconBaseUrl,
           authenticationRequired: passwordAuthEnabled,
-          capabilities: inventoryCapabilities(inventory)
+          guestLayoutAvailable: guestViewEnabled(inventory) && database.enabled && capabilities.services,
+          capabilities
         });
         return;
       }
@@ -1057,16 +1274,14 @@ export function buildServer() {
         return;
       }
       if (url.pathname === "/api/inventory") {
-        const user = await authenticatedUser(request);
-        if (passwordAuthEnabled && user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        await requirePermission("discovery.review", { legacy: true });
         if (!inventoryCapabilities(inventory).inventory) throw new HttpError(404, "Discovery ist nicht konfiguriert.");
         const discovery = await persistDiscovery(await getDiscovery());
         sendJson(response, 200, await discoveryPayload(discovery));
         return;
       }
       if (url.pathname === "/api/inventory/suggestions") {
-        const user = await authenticatedUser(request);
-        if (passwordAuthEnabled && user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        await requirePermission("discovery.review", { legacy: true });
         if (!inventoryCapabilities(inventory).inventory) throw new HttpError(404, "Discovery ist nicht konfiguriert.");
         const discovery = await getDiscovery();
         response.setHeader("Content-Disposition", "attachment; filename=scope-inventory-suggestions.yaml");
@@ -1076,16 +1291,14 @@ export function buildServer() {
         return;
       }
       if (url.pathname === "/api/admin/discovery-proposal-count") {
-        const user = await authenticatedUser(request);
-        if (passwordAuthEnabled && user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        await requirePermission("discovery.review", { legacy: true });
         if (!inventoryCapabilities(inventory).inventory) throw new HttpError(404, "Discovery ist nicht konfiguriert.");
         const proposals = await database.listDiscoveryProposals();
         sendJson(response, 200, { pending: proposals.filter((proposal) => proposal.state === "pending").length });
         return;
       }
       if (url.pathname === "/api/admin/discovery-proposals") {
-        const user = await authenticatedUser(request);
-        if (passwordAuthEnabled && user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        await requirePermission("discovery.review", { legacy: true });
         if (!inventoryCapabilities(inventory).inventory) throw new HttpError(404, "Discovery ist nicht konfiguriert.");
         const discovery = await persistDiscovery(await getDiscovery());
         const proposals = await database.listDiscoveryProposals();
@@ -1134,8 +1347,7 @@ export function buildServer() {
         return;
       }
       if (url.pathname === "/api/admin/discovery-export") {
-        const user = await authenticatedUser(request);
-        if (passwordAuthEnabled && user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        await requirePermission(url.searchParams.get("format") === "review" ? "discovery.review" : "discovery.export", { legacy: true });
         if (!inventoryCapabilities(inventory).inventory) throw new HttpError(404, "Discovery ist nicht konfiguriert.");
         const format = url.searchParams.get("format") === "review" ? "review" : "full";
         const filename = format === "review" ? "scope-discovery-review.yaml" : "scope-inventory-merged.yaml";
@@ -1145,8 +1357,7 @@ export function buildServer() {
         return;
       }
       if (url.pathname === "/api/diagnostics/service") {
-        const user = await authenticatedUser(request);
-        if (passwordAuthEnabled && user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("diagnostics.run", { legacy: true });
         const id = url.searchParams.get("id");
         const services = (await getConfig()).groups.flatMap((group) => group.panels.flatMap((panel) =>
           panel.items.map((service) => ({ ...service, targetId: `${group.id}:${service.id ?? service.url}` }))
@@ -1159,7 +1370,7 @@ export function buildServer() {
           parsed.pathname = service.health.path;
           diagnosticUrl = parsed.toString();
         }
-        sendJson(response, 200, await diagnoseUrl(diagnosticUrl, {
+        const result = await diagnoseUrl(diagnosticUrl, {
           timeoutMs: service.health?.["timeout-ms"] ?? Number.parseInt(process.env.STATUS_CHECK_TIMEOUT_MS ?? "4000", 10),
           checkOptions: {
             method: service.health?.method,
@@ -1167,17 +1378,22 @@ export function buildServer() {
             followRedirects: service.health?.["follow-redirects"] === true,
             rejectUnauthorized: service.certificates?.["reject-unauthorized"] !== false
           }
-        }));
+        });
+        await database.recordAudit({ actor: user?.username ?? "anonymous", action: "diagnostics.executed", targetType: "service",
+          targetId: id, detail: { source: "direct" }, remoteAddress: remoteAddress(request) });
+        sendJson(response, 200, result);
         return;
       }
       if (url.pathname === "/api/diagnostics/server") {
-        const user = await authenticatedUser(request);
-        if (passwordAuthEnabled && user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        const user = await requirePermission("diagnostics.run", { legacy: true });
         const server = (await getServersConfig()).servers.find((candidate) => candidate.id === url.searchParams.get("id"));
         if (!server) throw new HttpError(404, "Server nicht gefunden.");
-        sendJson(response, 200, await diagnoseServer(server, {
+        const result = await diagnoseServer(server, {
           timeoutMs: Number.parseInt(process.env.REMOTE_STATUS_CHECK_TIMEOUT_MS ?? "4000", 10)
-        }));
+        });
+        await database.recordAudit({ actor: user?.username ?? "anonymous", action: "diagnostics.executed", targetType: "server",
+          targetId: server.id, detail: { source: "direct" }, remoteAddress: remoteAddress(request) });
+        sendJson(response, 200, result);
         return;
       }
       if (url.pathname === "/api/remote/connections") {
@@ -1234,21 +1450,23 @@ export function buildServer() {
         return;
       }
       if (url.pathname === "/api/admin/notification-history") {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        await requirePermission("notifications.manage");
         sendJson(response, 200, { deliveries: await database.notificationHistory({ limit: url.searchParams.get("limit") ?? 50 }) });
         return;
       }
       if (url.pathname === "/api/admin/maintenance") {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
+        await requirePermission("maintenance.manage");
         sendJson(response, 200, { windows: await database.listMaintenanceWindows({ activeOnly: url.searchParams.get("active") === "true" }) });
         return;
       }
-      if (url.pathname === "/api/admin/audit") {
-        const user = await authenticatedUser(request);
-        if (user?.role !== "admin") throw new HttpError(403, "Administratorrechte erforderlich.");
-        sendJson(response, 200, { events: await database.auditHistory({ limit: url.searchParams.get("limit") ?? 100 }) });
+      if (["/api/admin/audit", "/api/admin/login-history"].includes(url.pathname)) {
+        await requirePermission("audit.read");
+        const signins = url.pathname.endsWith("/login-history") || url.searchParams.get("view") === "signins";
+        const limit = url.searchParams.get("limit");
+        const events = signins
+          ? await database.loginHistory({ filter: url.searchParams.get("filter"), limit: limit ?? 50 })
+          : await database.auditHistory({ limit: limit ?? 100 });
+        sendJson(response, 200, { events });
         return;
       }
       await serveStatic(url.pathname, response);
@@ -1269,8 +1487,14 @@ export function buildServer() {
     try {
       const inventory = await getValidatedInventory();
       const passwordAuthEnabled = inventory.authenticate === true;
-      if (passwordAuthEnabled && !await authenticatedUser(request)) {
-        socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+      if (passwordAuthEnabled) {
+        const user = await authenticatedUser(request);
+        if (!user || !effectivePermissions(inventory, user, remoteAccessRole).includes("remote.connect")) {
+          socket.end(`HTTP/1.1 ${user ? "403 Forbidden" : "401 Unauthorized"}\r\nConnection: close\r\n\r\n`);
+          return;
+        }
+      } else if (remoteAccessRole === "admin") {
+        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
       }
       sessions.handleUpgrade(request, socket, head, await getRequestUser(request));
@@ -1289,11 +1513,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.log(`Inventory: ${inventoryConfigFile}`);
   });
 
-  const configuredHistoryIntervalMs = Number.parseInt(process.env.STATUS_HISTORY_INTERVAL_MS ?? "60000", 10);
-  const historyIntervalMs = Number.isInteger(configuredHistoryIntervalMs)
-    ? Math.max(15000, configuredHistoryIntervalMs)
-    : 60000;
-  const historyJitterMs = Math.max(0, Number.parseInt(process.env.STATUS_HISTORY_JITTER_MS ?? "5000", 10) || 0);
   const maxBackoffMs = Math.max(historyIntervalMs, Number.parseInt(process.env.STATUS_HISTORY_MAX_BACKOFF_MS ?? "900000", 10) || 900000);
   let historyFailures = 0;
   let historyTimer;

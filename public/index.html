@@ -9,6 +9,7 @@
     <script src="/theme-init.js"></script>
     <link rel="stylesheet" href="/vendor/xterm/xterm.css">
     <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/guest.css">
     <script src="/app.js" type="module"></script>
   </head>
   <body>
@@ -139,6 +140,7 @@
             <div class="environment-panel">
               <span id="service-group-label" class="environment-label">Groups</span>
               <nav id="group-nav" class="environment-nav" aria-label="Service groups"></nav>
+              <nav id="guest-layout-areas" class="environment-nav guest-area-nav" aria-label="Areas" hidden></nav>
               <div class="service-page-actions">
                 <button id="service-inbox-button" class="layout-toggle service-inbox-button" type="button" aria-haspopup="dialog" aria-controls="service-inbox-dialog" hidden>
                   <span data-i18n="addServices">Add services</span><output id="service-inbox-count" hidden>0</output>
@@ -147,13 +149,47 @@
               </div>
             </div>
             <div id="service-layout-toolbar" class="layout-toolbar" hidden>
-              <span data-i18n="layoutEditHint">Move, resize, or hide panels.</span>
+              <div id="service-layout-choices" class="layout-mode-switch" role="group" data-i18n-aria-label="serviceLayoutMode" aria-label="Layout mode" hidden>
+                <button id="personal-layout-button" type="button" aria-pressed="true" aria-controls="service-personal-layout" data-i18n="personalLayout">My layout</button>
+                <button id="guest-layout-button" type="button" aria-pressed="false" aria-controls="guest-layout-editor" data-i18n="guestView">Guest view</button>
+              </div>
+              <span id="service-layout-personal-hint" data-i18n="layoutEditHint">Move, resize, or hide panels.</span>
               <button id="service-layout-reset" type="button" data-i18n="resetLayout">Reset layout</button>
             </div>
-            <div id="service-filter-bar" class="filter-bar" hidden><span data-i18n="filterByTag">Filter by tag</span><div id="service-tag-filters" class="tag-filters"></div></div>
-
-            <div id="dashboard-error" class="error" role="alert" hidden></div>
-            <div id="groups" class="groups" aria-live="polite"></div>
+            <div id="service-personal-layout">
+              <div id="service-filter-bar" class="filter-bar" hidden><span data-i18n="filterByTag">Filter by tag</span><div id="service-tag-filters" class="tag-filters"></div></div>
+              <div id="dashboard-error" class="error" role="alert" hidden></div>
+              <div id="groups" class="groups" aria-live="polite"></div>
+            </div>
+            <section id="guest-layout-editor" class="guest-layout-editor" aria-labelledby="guest-layout-title" hidden>
+              <header>
+                <div>
+                  <h2 id="guest-layout-title" data-i18n="sharedGuestLayout">Shared guest view</h2>
+                  <p data-i18n="guestLayoutHint">Arrange shared services and change card sizes. Access stays configured in the inventory.</p>
+                </div>
+                <div class="guest-layout-actions">
+                  <button id="guest-layout-preview-toggle" type="button" aria-pressed="false" data-i18n="guestLayoutPreview">Guest preview</button>
+                  <button id="guest-layout-reset" type="button" data-i18n="guestLayoutReset" disabled>Reset to inventory order</button>
+                  <button id="guest-layout-save" type="button" aria-haspopup="dialog" data-i18n="guestLayoutSave" disabled>Publish guest layout</button>
+                </div>
+              </header>
+              <div id="guest-layout-filters" class="guest-layout-filters">
+                <label><span data-i18n="guestLayoutSearch">Find services</span><input id="guest-layout-search" type="search" autocomplete="off"></label>
+              </div>
+              <p id="guest-layout-message" role="status"></p>
+              <p id="guest-layout-empty" class="guest-layout-empty" hidden></p>
+              <ul id="guest-layout-canvas" class="guest-services grid" role="list" aria-labelledby="guest-layout-title" hidden></ul>
+              <dialog id="guest-layout-confirm" class="guest-layout-confirm" aria-labelledby="guest-layout-confirm-title" aria-describedby="guest-layout-confirm-description">
+                <form method="dialog">
+                  <h2 id="guest-layout-confirm-title" data-i18n="guestLayoutConfirmTitle">Publish for all guests?</h2>
+                  <p id="guest-layout-confirm-description" data-i18n="guestLayoutConfirmDescription">This replaces the current layout for everyone who opens the guest view.</p>
+                  <div class="guest-layout-actions">
+                    <button value="cancel" data-i18n="guestLayoutConfirmCancel" autofocus>Cancel</button>
+                    <button value="publish" data-i18n="guestLayoutConfirmPublish">Confirm publication</button>
+                  </div>
+                </form>
+              </dialog>
+            </section>
           </section>
 
           <section id="monitoring-view" class="feature-view" hidden>
@@ -240,7 +276,19 @@
             <div id="admin-audit-pane" class="admin-pane" hidden>
               <section id="settings-audit" class="settings-section">
                 <div><h3 data-i18n="auditLog">Audit log</h3><p data-i18n="auditLogDescription">Recent security and administrative actions.</p></div>
-                <div id="settings-audit-events" class="settings-users"></div>
+                <div class="settings-fields audit-filters">
+                  <div id="audit-scope" class="proposal-filters" role="group" aria-label="Events to show" data-i18n-aria-label="auditScope">
+                    <button type="button" data-audit-view="all" aria-pressed="true" data-i18n="auditAllEvents">All events</button>
+                    <button type="button" data-audit-view="signins" aria-pressed="false" data-i18n="auditSignIns">Sign-ins</button>
+                  </div>
+                  <label id="audit-signin-filter-label" hidden><span data-i18n="loginHistoryFilter">Filter</span><select id="audit-signin-filter">
+                    <option value="all" data-i18n="loginHistoryAll">All attempts</option>
+                    <option value="local" data-i18n="loginHistoryLocal">Local</option>
+                    <option value="oidc" data-i18n="loginHistorySso">SSO</option>
+                    <option value="failed" data-i18n="loginHistoryFailed">Failed</option>
+                  </select></label>
+                </div>
+                <div id="settings-audit-events" class="settings-users" aria-live="polite"></div>
               </section>
             </div>
           </section>
@@ -279,13 +327,16 @@
                     <span aria-hidden="true">!</span>
                     <div>
                     <strong data-i18n="inventoryRemainsSource">inventory.yaml remains the source of truth.</strong>
-                    <small data-i18n="serviceInboxExportHint">Copy or download the merged file, commit it to its source repository, and redeploy Scope.</small>
+                    <small id="service-inbox-export-hint" data-i18n="serviceInboxExportHint">Copy or download the merged file, commit it to its source repository, and redeploy Scope.</small>
                     <span id="service-inbox-status" aria-live="polite"></span>
                     </div>
                   </div>
-                  <div class="service-inbox-export-actions">
+                  <div id="service-inbox-full-export" class="service-inbox-export-actions">
                     <button id="service-inbox-copy" type="button" data-i18n="copyMergedInventory">Copy merged inventory</button>
                     <a href="/api/admin/discovery-export?format=full" download="inventory.yaml" data-i18n="downloadMergedInventory">Download inventory</a>
+                  </div>
+                  <div id="service-inbox-review-export" class="service-inbox-export-actions" hidden>
+                    <a href="/api/admin/discovery-export?format=review" download="scope-discovery-review.yaml" data-i18n="downloadDiscoveryReview">Download review</a>
                   </div>
                 </footer>
               </section>
@@ -437,6 +488,39 @@
               <input id="settings-current-password" type="password" autocomplete="current-password" placeholder="Current password" data-i18n-placeholder="currentPassword">
               <input id="settings-new-password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="New password" data-i18n-placeholder="newPassword">
               <button id="settings-change-password" type="button" data-i18n="changePassword">Change password</button>
+            </div>
+          </section>
+          <section id="settings-mfa" class="settings-section" hidden>
+            <div><h3 data-i18n="mfaTitle">Two-factor authentication</h3><p id="mfa-state"></p></div>
+            <div id="mfa-settings-fields" class="settings-fields mfa-settings-fields" hidden>
+              <label><span data-i18n="currentPassword">Current password</span>
+                <input id="mfa-password" type="password" autocomplete="current-password"></label>
+              <button id="mfa-start" type="button" data-i18n="mfaStart">Set up authenticator</button>
+              <div id="mfa-setup" hidden>
+                <p data-i18n="mfaSetupHint">Scan this QR code with your authenticator app, then enter the six-digit code.</p>
+                <img id="mfa-qr" width="220" height="220" alt="Authenticator setup QR code" data-i18n-alt="mfaQrCode" hidden>
+                <details id="mfa-manual-setup">
+                  <summary data-i18n="mfaManualSetup">Enter setup key manually</summary>
+                  <p data-i18n="mfaManualSetupHint">Choose a time-based account in your authenticator app and enter this key.</p>
+                  <input id="mfa-secret" readonly autocomplete="off" data-i18n-aria-label="mfaSetupKey" aria-label="Authenticator setup key">
+                </details>
+              </div>
+              <label id="mfa-code-field" hidden><span data-i18n="mfaCode">Authenticator or recovery code</span>
+                <input id="mfa-code" type="text" autocomplete="one-time-code" maxlength="27" autocapitalize="off" spellcheck="false"></label>
+              <button id="mfa-submit" type="button" hidden></button>
+            </div>
+            <div id="mfa-recovery" class="settings-fields" hidden>
+              <p data-i18n="mfaRecoveryHint">Save these one-time recovery codes now. Scope will not show them again.</p>
+              <pre id="mfa-recovery-codes"></pre>
+              <button id="mfa-finish" type="button" data-i18n="mfaSignInAgain">Sign in again</button>
+            </div>
+            <p id="mfa-status" role="status"></p>
+          </section>
+          <section id="settings-sessions" class="settings-section" hidden>
+            <div><h3 data-i18n="activeSessions">Active sessions</h3><p data-i18n="sessionsHint">Review and sign out other Scope sessions.</p></div>
+            <div class="settings-fields">
+              <ul id="settings-session-list" class="settings-session-list"></ul>
+              <p id="settings-session-status" role="status"></p>
             </div>
           </section>
           <p id="settings-status" class="settings-status" aria-live="polite"></p>

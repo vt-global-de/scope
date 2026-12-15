@@ -6,6 +6,9 @@ const form = document.querySelector("#login-form");
 const usernameInput = document.querySelector("#login-username");
 const displayNameInput = document.querySelector("#login-display-name");
 const passwordInput = document.querySelector("#login-password");
+const mfaInput = document.querySelector("#login-mfa-code");
+const mfaField = document.querySelector("#login-mfa-field");
+const mfaLabel = document.querySelector("#login-mfa-label");
 const passwordConfirmationInput = document.querySelector("#login-password-confirmation");
 const displayNameLabel = document.querySelector("#display-name-label");
 const displayNameField = document.querySelector("#display-name-field");
@@ -21,6 +24,12 @@ const themeToggle = document.querySelector("#login-theme-toggle");
 const languageToggle = document.querySelector("#login-language-toggle");
 const titleElement = document.querySelector("#login-app-title");
 const subtitleElement = document.querySelector("#login-app-subtitle");
+const guestLink = document.querySelector("#login-guest");
+const externalLogin = document.querySelector("#login-external");
+const oidcError = document.querySelector("#login-oidc-error");
+const oidcErrors = new Map([
+  ["failed", "oidcLoginFailed"], ["denied", "oidcLoginDenied"], ["unavailable", "oidcLoginUnavailable"]
+]);
 let locale = supportedLocales.includes(document.documentElement.lang) ? document.documentElement.lang : "en";
 let setupMode = false;
 
@@ -91,10 +100,20 @@ form.addEventListener("submit", async (event) => {
         username: usernameInput.value,
         password: passwordInput.value,
         passwordConfirmation: passwordConfirmationInput.value
-      } : { username: usernameInput.value, password: passwordInput.value })
+      } : { username: usernameInput.value, password: passwordInput.value,
+        ...(!mfaField.hidden ? { code: mfaInput.value.trim() } : {}) })
     });
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
+      if (!setupMode && result.mfaRequired === true) {
+        mfaField.hidden = mfaLabel.hidden = false;
+        mfaInput.required = true;
+        mfaInput.focus();
+        mfaInput.select();
+        errorElement.textContent = t(result.invalidCode ? "mfaInvalidCode" : "mfaLoginPrompt");
+        errorElement.hidden = false;
+        return;
+      }
       errorElement.textContent = setupMode
         ? result.error || t("setupFailed")
         : t(response.status === 429 ? "loginRateLimited" : "loginFailed");
@@ -112,6 +131,12 @@ form.addEventListener("submit", async (event) => {
   }
 });
 
+usernameInput.addEventListener("input", () => {
+  mfaField.hidden = mfaLabel.hidden = true;
+  mfaInput.value = "";
+  mfaInput.required = false;
+});
+
 applyLanguage(locale);
 applyTheme(document.documentElement.dataset.theme || "dark");
 
@@ -121,6 +146,19 @@ try {
     const config = await response.json();
     if (!config.enabled) window.location.replace("/");
     setLoginMode(config.setupRequired === true);
+    guestLink.hidden = config.guestEnabled !== true || setupMode;
+    externalLogin.hidden = config.oidcEnabled !== true || setupMode;
+    if (!externalLogin.hidden) {
+      promptElement.dataset.i18n = "chooseLoginMethod";
+      promptElement.textContent = t("chooseLoginMethod");
+    }
+    const oidcErrorKey = oidcErrors.get(new URLSearchParams(location.search).get("oidc"));
+    if (oidcErrorKey && !externalLogin.hidden) {
+      oidcError.dataset.i18n = oidcErrorKey;
+      oidcError.textContent = t(oidcErrorKey);
+      oidcError.hidden = false;
+      history.replaceState(null, "", "/login");
+    }
     titleElement.textContent = config.title || "Scope";
     subtitleElement.textContent = config.subtitle || "";
     document.title = `${config.title || "Scope"} · ${t(config.setupRequired ? "setup" : "login")}`;

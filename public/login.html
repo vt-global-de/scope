@@ -54,6 +54,15 @@
             <h1 id="login-title" data-i18n="welcomeBack">Welcome back.</h1>
             <span id="login-prompt" data-i18n="loginPrompt">Sign in with your Scope account to open your control plane.</span>
           </div>
+          <div id="login-external" hidden>
+            <form method="post" action="/auth/oidc/start">
+              <button class="login-submit login-submit-sso" type="submit">
+                <span data-i18n="loginWithSso">Sign in with SSO</span><i aria-hidden="true">→</i>
+              </button>
+            </form>
+            <p id="login-oidc-error" class="login-error" role="alert" hidden></p>
+            <p class="login-method-divider" data-i18n="loginOrLocal">Or sign in locally</p>
+          </div>
           <form id="login-form">
             <label id="display-name-label" for="login-display-name" data-i18n="displayName" hidden>Display name</label>
             <div id="display-name-field" class="input-field" hidden>
@@ -61,7 +70,7 @@
             </div>
             <label for="login-username" data-i18n="username">Username</label>
             <div class="input-field">
-              <input id="login-username" name="username" type="text" autocomplete="username" required autofocus>
+              <input id="login-username" name="username" type="text" autocomplete="username" required>
             </div>
             <label for="login-password" data-i18n="password">Password</label>
             <div class="password-field">
@@ -72,11 +81,16 @@
             <div id="password-confirmation-field" class="input-field" hidden>
               <input id="login-password-confirmation" name="password-confirmation" type="password" autocomplete="new-password">
             </div>
+            <label id="login-mfa-label" for="login-mfa-code" data-i18n="mfaCode" hidden>Authenticator or recovery code</label>
+            <div id="login-mfa-field" class="input-field" hidden>
+              <input id="login-mfa-code" name="code" type="text" autocomplete="one-time-code" maxlength="27" autocapitalize="off" spellcheck="false">
+            </div>
             <p id="login-error" class="login-error" role="alert" hidden></p>
             <button id="login-submit" class="login-submit" type="submit">
               <span data-i18n="openScope">Open Scope</span><i aria-hidden="true">→</i>
             </button>
           </form>
+          <a id="login-guest" class="login-alternative" href="/guest" data-i18n="guestView" hidden>Guest view</a>
           <p class="login-note"><i></i><span data-i18n="privateSession">Your session stays private on this device.</span></p>
         </div>
       </section>

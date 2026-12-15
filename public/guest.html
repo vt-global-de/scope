@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en" data-module="services">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex, nofollow">
+    <title>Scope · Guest view</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <script src="/theme-init.js"></script>
+    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/guest.css">
+    <script src="/guest.js" type="module"></script>
+  </head>
+  <body>
+    <main class="guest-workspace">
+      <header class="guest-header">
+        <span class="guest-brand"><img src="/favicon.svg" alt="" width="40" height="40">Scope</span>
+        <a class="guest-sign-in" href="/login" data-i18n="guestSignIn">Sign in to Scope</a>
+      </header>
+      <section aria-labelledby="guest-title">
+        <p class="guest-kicker" data-i18n="guestView">Guest view</p>
+        <h1 id="guest-title" data-i18n="guestServicesTitle">Shared services</h1>
+        <p class="guest-hint" data-i18n="guestServicesHint">Open shared services directly. A service may still ask you to sign in.</p>
+        <p id="guest-message" role="status" data-i18n="guestLoading">Loading shared services…</p>
+        <div id="guest-area-panel" class="environment-panel" hidden>
+          <span class="environment-label" data-i18n="guestLayoutAreaNavigation">Areas</span>
+          <nav id="guest-area-nav" class="environment-nav guest-area-nav" aria-label="Areas"></nav>
+        </div>
+        <ul id="guest-services" class="guest-services grid" role="list" aria-labelledby="guest-title" hidden></ul>
+      </section>
+    </main>
+  </body>
+</html>

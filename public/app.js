@@ -1,8 +1,13 @@
 import { Terminal } from "/vendor/xterm/xterm.mjs";
 import { FitAddon } from "/vendor/xterm-addon-fit/addon-fit.mjs";
 import { supportedLocales, translate } from "/i18n.mjs";
-import { defaultIconBaseUrl, iconFallback, iconSource } from "/icons.mjs";
+import { defaultIconBaseUrl } from "/icons.mjs";
+import { createServiceCard, createServiceIcon as renderServiceIcon } from "/service-card.mjs";
+import { MAX_PANEL_COLUMNS, createCardControls, normalizedCardWidth, updateCardGridColumns as updatePanelGridColumns } from "/card-layout-ui.mjs";
 import { filterOverviewRows, overviewChannelStatus, overviewProbeStatus, summarizeOverview } from "/overview-status.mjs";
+import { bindGuestLayoutEditor } from "/guest-layout-editor.mjs";
+import { bindMfaSettings } from "/mfa-settings.mjs";
+import { bindSessionSettings } from "/session-settings.mjs";
 
 const overviewView = document.querySelector("#overview-view");
 const dashboardView = document.querySelector("#dashboard-view");
@@ -153,6 +158,13 @@ const settingsCreateUser = document.querySelector("#settings-create-user");
 const settingsUsers = document.querySelector("#settings-users");
 const settingsAudit = document.querySelector("#settings-audit");
 const settingsAuditEvents = document.querySelector("#settings-audit-events");
+const auditScope = document.querySelector("#audit-scope");
+const auditSigninFilter = document.querySelector("#audit-signin-filter");
+const auditSigninFilterLabel = document.querySelector("#audit-signin-filter-label");
+let auditView = "all";
+let auditEvents = [];
+let auditState = "idle";
+let auditRequest = 0;
 const sshTerminalElement = document.querySelector("#ssh-terminal");
 const sshTerminalCanvas = document.querySelector("#ssh-terminal-canvas");
 const rdpDisplayElement = document.querySelector("#rdp-display");
@@ -173,11 +185,6 @@ const favoritesStorageKey = "scope-favorites";
 const panelLayoutStorageKey = "scope-panel-layout-v1";
 const rdpQualityStorageKey = "scope-rdp-stream-profile";
 const PANEL_WIDTHS = ["xsmall", "small", "medium", "large", "full"];
-const CARD_WIDTHS = ["xsmall", "small", "medium", "large", "full"];
-const MAX_PANEL_COLUMNS = 6;
-const CUSTOM_CARD_GRID_COLUMNS = 12;
-const MIN_PANEL_WIDTH_PX = 190;
-const MIN_COMPACT_PANEL_WIDTH_PX = 150;
 const cardElements = new Map();
 const panelOpenState = new Map();
 const panelGridObservers = new WeakMap();
@@ -211,6 +218,14 @@ let searchQuery = "";
 let favoriteOverrides = {};
 let panelLayoutOverrides = {};
 let account;
+let guestLayoutAvailable = false;
+let scopeAuthenticationRequired = false;
+const guestLayoutEditor = bindGuestLayoutEditor((key) => t(key), {
+  canOpen: () => layoutEditing.services && guestLayoutAvailable && account?.role === "admin",
+  getAreas: () => dashboardConfig?.groups ?? [],
+  getActiveArea: () => dashboardConfig?.groups[Math.max(0, groupSlugs.indexOf(parseRoute().environment))]?.id,
+  onChange: () => syncServiceLayoutMode()
+});
 let latestAgents = [];
 let selectedAgent;
 let agentDetailsFilter = "all";
@@ -225,6 +240,13 @@ let draggedCard;
 
 const auditActionTranslationKeys = Object.freeze({
   "auth.login": "auditActionLogin",
+  "auth.oidc_login": "auditActionOidcLogin",
+  "auth.oidc_failed": "auditActionOidcFailed",
+  "auth.mfa_enabled": "auditActionMfaEnabled",
+  "auth.mfa_disabled": "auditActionMfaDisabled",
+  "auth.mfa_failed": "auditActionMfaFailed",
+  "auth.session_revoked": "auditActionSessionRevoked",
+  "guest.layout_updated": "auditActionGuestLayout",
   "auth.login_failed": "auditActionLoginFailed",
   "auth.logout": "auditActionLogout",
   "user.initial_admin_created": "auditActionInitialAdminCreated",
@@ -238,6 +260,7 @@ const auditActionTranslationKeys = Object.freeze({
   "notification.disabled": "auditActionNotificationDisabled",
   "remote.launched": "auditActionRemoteLaunched",
   "remote.closed": "auditActionRemoteClosed",
+  "diagnostics.executed": "auditActionDiagnosticsExecuted",
   "maintenance.created": "auditActionMaintenanceCreated",
   "maintenance.deleted": "auditActionMaintenanceDeleted",
   "discovery.proposal.accepted": "auditActionDiscoveryAccepted",
@@ -260,6 +283,11 @@ try {
 
 function t(key, values) {
   return translate(locale, key, values);
+}
+
+function can(permission, { legacy = false } = {}) {
+  if (!scopeAuthenticationRequired && !account) return legacy;
+  return account?.permissions?.includes(permission) ?? false;
 }
 
 function rdpStreamProfileNames() {
@@ -338,6 +366,7 @@ function plural(count, singular, multiple) {
 }
 
 function applyStaticTranslations() {
+  document.querySelectorAll("[data-i18n-alt]").forEach((element) => { element.alt = t(element.dataset.i18nAlt); });
   document.documentElement.lang = locale;
   document.querySelectorAll("[data-i18n]").forEach((element) => {
     if (element === sessionTitleElement && activeSession) return;
@@ -407,6 +436,7 @@ function rerenderLocalizedContent() {
   if (latestDiscoveryProposals.proposals.length || latestDiscoveryProposals.destinations.length) renderDiscoveryProposals(latestDiscoveryProposals);
   if (selectedAgent) renderAgentDetails();
   if (selectedTargetDetails) renderTargetDetails();
+  if (!adminAuditPane.hidden) renderAuditEvents();
   renderOverview();
   renderSearchResults();
   if (!activeSession) setActiveModule(parseRoute().module);
@@ -494,6 +524,17 @@ function updateLayoutToggleLabels() {
   }
 }
 
+function syncServiceLayoutMode() {
+  const guestMode = guestLayoutEditor.active;
+  document.querySelector("#service-layout-choices").hidden = !(layoutEditing.services && guestLayoutAvailable && account?.role === "admin");
+  document.querySelector("#service-personal-layout").hidden = guestMode;
+  document.querySelector("#service-layout-personal-hint").hidden = guestMode;
+  serviceLayoutReset.hidden = guestMode;
+  groupNavElement.hidden = guestMode;
+  serviceInboxButton.hidden = guestMode || !appCapabilities.inventory || !can("discovery.review", { legacy: true });
+  guestLayoutEditor.sync();
+}
+
 function applyLayoutEditorState(module, groupId) {
   const services = module === "services";
   const container = services ? groupsElement : monitoringGroupsElement;
@@ -507,6 +548,7 @@ function applyLayoutEditorState(module, groupId) {
   container.dataset.layoutEditing = String(layoutEditing[module]);
   toolbar.hidden = !layoutEditing[module];
   reset.disabled = !Object.keys(groupLayoutOverride(module, groupId)).length;
+  if (services) syncServiceLayoutMode();
   updateLayoutToggleLabels();
   updatePanelMoveButtons(container);
   container.querySelectorAll(".card-layout-grid").forEach((grid) => {
@@ -516,6 +558,7 @@ function applyLayoutEditorState(module, groupId) {
 }
 
 function setLayoutEditing(module, editing) {
+  if (module === "services" && !editing && !guestLayoutEditor.leave()) return;
   layoutEditing[module] = editing;
   const route = parseRoute();
   const groupId = module === "services"
@@ -618,31 +661,6 @@ function dashboardItemCount(group) {
   return dashboardPanels(group).reduce((total, panel) => total + panel.items.length, 0);
 }
 
-function updatePanelGridColumns(grid) {
-  const configuredItemCount = Number(grid.dataset.itemCount) || 1;
-  const editing = grid.closest("[data-layout-editing]")?.dataset.layoutEditing === "true";
-  const visibleItemCount = [...grid.querySelectorAll(":scope > .layout-card-shell")]
-    .filter((card) => card.dataset.cardHidden !== "true").length;
-  const itemCount = editing ? configuredItemCount : Math.max(visibleItemCount, 1);
-  const minimumWidth = document.documentElement.dataset.density === "compact"
-    ? Number(grid.dataset.compactMinimumWidth) || MIN_COMPACT_PANEL_WIDTH_PX
-    : Number(grid.dataset.minimumWidth) || MIN_PANEL_WIDTH_PX;
-  const gap = Number.parseFloat(getComputedStyle(grid).columnGap) || 0;
-  const fittingColumns = Math.max(1, Math.floor((grid.clientWidth + gap) / (minimumWidth + gap)));
-  const customizedWidths = grid.dataset.cardWidthsCustomized === "true";
-  const columns = customizedWidths
-    ? CUSTOM_CARD_GRID_COLUMNS
-    : Math.min(itemCount, MAX_PANEL_COLUMNS, fittingColumns);
-  grid.style.setProperty("--panel-columns", columns);
-  const configuredSpans = customizedWidths
-    ? { xsmall: 3, small: 4, medium: 6, large: 8, full: columns }
-    : { xsmall: 1, small: 1, medium: 2, large: 3, full: columns };
-  grid.querySelectorAll(".layout-card-shell").forEach((card) => {
-    const configuredSpan = configuredSpans[normalizedCardWidth(card.dataset.cardWidth)] ?? 1;
-    card.style.gridColumn = `span ${Math.min(columns, configuredSpan)}`;
-  });
-}
-
 function configurePanelGrid(grid, itemCount, { minimumWidth, compactMinimumWidth } = {}) {
   grid.dataset.itemCount = itemCount;
   if (minimumWidth) grid.dataset.minimumWidth = minimumWidth;
@@ -668,10 +686,6 @@ function panelIdentifier(panel, index = 0) {
 
 function normalizedPanelWidth(width) {
   return PANEL_WIDTHS.includes(width) ? width : "full";
-}
-
-function normalizedCardWidth(width) {
-  return CARD_WIDTHS.includes(width) ? width : "full";
 }
 
 function layoutGroupKey(groupId) {
@@ -851,72 +865,27 @@ function moveCard(card, direction, context) {
 }
 
 function createCardLayoutControls(card, context) {
-  const controls = document.createElement("div");
-  controls.className = "card-layout-controls";
-  const dragHandle = document.createElement("button");
-  dragHandle.type = "button";
-  dragHandle.className = "card-drag-handle";
-  dragHandle.draggable = true;
-  dragHandle.textContent = "⠿";
-  dragHandle.title = t("moveCard");
-  dragHandle.setAttribute("aria-label", t("moveCard"));
-  dragHandle.addEventListener("dragstart", (event) => {
-    draggedCard = card;
-    card.classList.add("card-dragging");
-    event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", context.cardId);
+  const controls = createCardControls(t, {
+    width: context.width,
+    hidden: context.hidden,
+    move: (direction) => moveCard(card, direction, context),
+    resize: (width) => setCardWidth(context, width, card),
+    visibility: () => setCardVisibility(context, card.dataset.cardHidden !== "true", card),
+    dragStart(event) {
+      draggedCard = card;
+      card.classList.add("card-dragging");
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", context.cardId);
+    },
+    dragEnd() {
+      draggedCard = undefined;
+      card.classList.remove("card-dragging");
+      card.parentElement?.querySelectorAll(".card-drop-before, .card-drop-after").forEach((element) => {
+        element.classList.remove("card-drop-before", "card-drop-after");
+        delete element.dataset.dropAxis;
+      });
+    }
   });
-  dragHandle.addEventListener("dragend", () => {
-    draggedCard = undefined;
-    card.classList.remove("card-dragging");
-    card.parentElement?.querySelectorAll(".card-drop-before, .card-drop-after").forEach((element) => {
-      element.classList.remove("card-drop-before", "card-drop-after");
-      delete element.dataset.dropAxis;
-    });
-  });
-  const previous = document.createElement("button");
-  previous.type = "button";
-  previous.dataset.cardMove = "previous";
-  previous.textContent = "←";
-  previous.title = t("moveCardPrevious");
-  previous.setAttribute("aria-label", previous.title);
-  previous.addEventListener("click", () => moveCard(card, -1, context));
-  const next = document.createElement("button");
-  next.type = "button";
-  next.dataset.cardMove = "next";
-  next.textContent = "→";
-  next.title = t("moveCardNext");
-  next.setAttribute("aria-label", next.title);
-  next.addEventListener("click", () => moveCard(card, 1, context));
-  const visibility = document.createElement("button");
-  visibility.type = "button";
-  visibility.dataset.cardAction = "visibility";
-  visibility.textContent = context.hidden ? "○" : "◉";
-  visibility.title = context.hidden ? t("showCard") : t("hideCard");
-  visibility.setAttribute("aria-label", visibility.title);
-  visibility.addEventListener("click", () => setCardVisibility(context, card.dataset.cardHidden !== "true", card));
-  const sizeLabel = document.createElement("span");
-  sizeLabel.textContent = t("cardSize");
-  const sizes = document.createElement("span");
-  sizes.className = "card-size-options";
-  const sizeLabels = {
-    xsmall: ["XS", t("cardSizeXSmall")],
-    small: ["S", t("cardSizeSmall")], medium: ["M", t("cardSizeMedium")],
-    large: ["L", t("cardSizeLarge")], full: ["↔", t("cardSizeFull")]
-  };
-  for (const width of CARD_WIDTHS) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "card-size-button";
-    button.dataset.width = width;
-    button.textContent = sizeLabels[width][0];
-    button.title = sizeLabels[width][1];
-    button.setAttribute("aria-label", sizeLabels[width][1]);
-    button.setAttribute("aria-pressed", String(width === context.width));
-    button.addEventListener("click", () => setCardWidth(context, width, card));
-    sizes.append(button);
-  }
-  controls.append(dragHandle, previous, next, visibility, sizeLabel, sizes);
   card.addEventListener("dragover", (event) => {
     if (!draggedCard || draggedCard === card || draggedCard.parentElement !== card.parentElement
       || card.closest("[data-layout-editing]")?.dataset.layoutEditing !== "true") return;
@@ -1313,7 +1282,7 @@ function createTargetCheckRow(label, result) {
   detail.textContent = result?.detail || localizedCheckStatus(status);
   copy.append(title, detail);
   const metadata = document.createElement("div");
-  const source = document.createElement(result?.source === "agent" && account?.role === "admin" ? "button" : "span");
+  const source = document.createElement(result?.source === "agent" && can("agents.view") ? "button" : "span");
   const time = document.createElement("time");
   source.textContent = checkSourceText(result);
   if (source instanceof HTMLButtonElement) {
@@ -1443,7 +1412,7 @@ function openTargetDetails(details) {
 }
 
 async function openAgentDetailsByKey(agentKey) {
-  if (account?.role !== "admin") return;
+  if (!can("agents.view")) return;
   let agent = latestAgents.find((candidate) => candidate.key === agentKey);
   if (!agent) {
     const response = await fetch("/api/admin/agents", { cache: "no-store" });
@@ -1495,39 +1464,11 @@ function aggregateTargetStatus(results) {
 }
 
 function createServiceIcon(value, name) {
-  const container = document.createElement("span");
-  container.className = "icon";
-  container.setAttribute("aria-hidden", "true");
-  const fallback = iconFallback(value, name);
-  const source = iconSource(value, iconBaseUrl);
-  if (!source) {
-    container.textContent = fallback;
-    return container;
-  }
-  const image = document.createElement("img");
-  image.src = source;
-  image.alt = "";
-  image.loading = "lazy";
-  image.decoding = "async";
-  image.referrerPolicy = "no-referrer";
-  image.addEventListener("error", () => {
-    container.replaceChildren(document.createTextNode(fallback));
-  }, { once: true });
-  container.append(image);
-  return container;
+  return renderServiceIcon(value, name, iconBaseUrl);
 }
 
 function createDashboardCard(item, group, panel, groupIndex, panelIndex, itemIndex, cardLayout) {
   const url = parseHttpUrl(item.url);
-  const card = document.createElement(url ? "a" : "article");
-  card.className = `card${url ? "" : " card-disabled"}`;
-  card.dataset.status = "pending";
-  if (url) { card.href = url.href; card.target = "_blank"; card.rel = "noopener noreferrer"; }
-  cardElements.set(`${groupIndex}:${panelIndex}:${itemIndex}`, card);
-
-  const top = document.createElement("span");
-  top.className = "card-top";
-  const icon = createServiceIcon(item.icon, item.name);
   const state = document.createElement("span");
   state.className = "card-state";
   state.title = t("statusChecking");
@@ -1539,45 +1480,17 @@ function createDashboardCard(item, group, panel, groupIndex, panelIndex, itemInd
   const topMeta = document.createElement("span");
   topMeta.className = "card-top-meta";
   topMeta.append(state);
-  top.append(icon, topMeta);
-
-  const content = document.createElement("span");
-  content.className = "card-content";
-  const name = document.createElement("strong");
-  name.textContent = item.name;
-  name.title = item.name;
-  content.append(name);
-  if (item.description) {
-    const description = document.createElement("span");
-    description.className = "card-description";
-    description.textContent = item.description;
-    description.title = item.description;
-    content.append(description);
-  }
-  if (item.tags?.length) content.append(createTagList(item.tags));
-  let footer;
-  if (url) {
-    footer = document.createElement("span");
-    footer.className = "card-footer";
-    const hostname = document.createElement("span");
-    hostname.className = "card-host";
-    hostname.textContent = url.host;
-    footer.append(hostname);
-  }
-  card.append(top, content);
-  if (footer) card.append(footer);
-  const shell = document.createElement("div");
-  shell.className = "service-card-shell";
-  const surface = document.createElement("div");
-  surface.className = "service-card-surface";
   const utilities = document.createElement("div");
   utilities.className = "service-card-utilities";
   utilities.append(
     createTargetInfoButton(() => openTargetDetails({ kind: "service", item, group, panel, groupIndex, panelIndex, itemIndex })),
     createFavoriteButton(serviceFavoriteKey(group, panel, item), item.favorite)
   );
-  surface.append(card, utilities);
-  shell.append(surface);
+  const { card, shell } = createServiceCard(item, {
+    url, iconBaseUrl, topMeta, utilities, tags: item.tags?.length ? createTagList(item.tags) : undefined
+  });
+  card.dataset.status = "pending";
+  cardElements.set(`${groupIndex}:${panelIndex}:${itemIndex}`, card);
   return configureLayoutCard(shell, cardLayout);
 }
 
@@ -1864,7 +1777,7 @@ function createMonitoringCard(host, cardLayout) {
     const actions = document.createElement("div");
     actions.className = "server-actions";
     if (connection) {
-      const remoteAllowed = !account || ["operator", "admin"].includes(account.role);
+      const remoteAllowed = can("remote.connect", { legacy: true });
       const button = document.createElement(remoteAllowed ? "button" : "span");
       if (remoteAllowed) button.type = "button";
       button.className = "server-remote-button";
@@ -2028,7 +1941,9 @@ function renderNotifications(channels) {
         [t("missingFields"), channel.missingFields.length ? channel.missingFields.join(", ") : t("none")]
       ]
     });
-    if (account?.role !== "admin") return card;
+    const manage = can("notifications.manage");
+    const test = can("notifications.test");
+    if (!manage && !test) return card;
     const actions = document.createElement("div");
     actions.className = "notification-actions";
     const toggleRow = document.createElement("label");
@@ -2092,7 +2007,9 @@ function renderNotifications(channels) {
         button.disabled = !channel.enabled || !channel.ready;
       }
     });
-    actions.append(toggleRow, button, result);
+    if (manage) actions.append(toggleRow);
+    if (test) actions.append(button);
+    actions.append(result);
     card.append(actions);
     return card;
   }));
@@ -2100,7 +2017,7 @@ function renderNotifications(channels) {
 }
 
 function renderNotificationHistory(deliveries) {
-  notificationHistorySection.hidden = account?.role !== "admin";
+  notificationHistorySection.hidden = !can("notifications.manage");
   if (notificationHistorySection.hidden) return;
   notificationHistoryList.replaceChildren(...deliveries.map((delivery) => {
     const row = document.createElement("article");
@@ -2121,7 +2038,7 @@ function renderNotificationHistory(deliveries) {
 }
 
 function renderMaintenanceWindows(windows) {
-  maintenanceSection.hidden = account?.role !== "admin";
+  maintenanceSection.hidden = !can("maintenance.manage");
   if (maintenanceSection.hidden) return;
   refreshMaintenanceTargets();
   maintenanceList.replaceChildren(...windows.map((window) => {
@@ -2162,7 +2079,7 @@ function refreshMaintenanceTargets() {
 }
 
 async function loadMaintenanceWindows() {
-  if (account?.role !== "admin") return;
+  if (!can("maintenance.manage")) return;
   const response = await fetch("/api/admin/maintenance?active=true", { cache: "no-store" });
   if (response.ok) renderMaintenanceWindows((await response.json()).windows || []);
 }
@@ -2959,12 +2876,11 @@ async function loadNotifications() {
     notificationsErrorElement.hidden = true;
     latestNotificationChannels = result.channels;
     renderNotifications(latestNotificationChannels);
-    if (account?.role === "admin") {
-      const [historyResponse] = await Promise.all([
-        fetch("/api/admin/notification-history?limit=30", { cache: "no-store" }), loadMaintenanceWindows()
-      ]);
+    await Promise.all([loadMaintenanceWindows(), (async () => {
+      if (!can("notifications.manage")) return;
+      const historyResponse = await fetch("/api/admin/notification-history?limit=30", { cache: "no-store" });
       if (historyResponse.ok) renderNotificationHistory((await historyResponse.json()).deliveries || []);
-    }
+    })()]);
   } catch (error) {
     notificationsErrorElement.textContent = t("notificationsLoadError", { error: error.message });
     notificationsErrorElement.hidden = false;
@@ -3518,7 +3434,8 @@ async function loadDiscoveryProposalCount() {
 
 function selectAdminTab(name) {
   const panes = { users: adminUsersPane, agents: adminAgentsPane, audit: adminAuditPane };
-  const selected = panes[name] ? name : "users";
+  const available = { users: can("admin.manage"), agents: can("agents.view"), audit: can("audit.read") };
+  const selected = available[name] ? name : Object.keys(available).find((key) => available[key]);
   Object.entries(panes).forEach(([key, pane]) => { pane.hidden = key !== selected; });
   adminTabs.querySelectorAll("button").forEach((button) => {
     if (button.dataset.adminTab === selected) button.setAttribute("aria-current", "page");
@@ -3526,7 +3443,7 @@ function selectAdminTab(name) {
   });
   if (selected === "users") loadUsers().catch(() => { adminStatus.textContent = t("usersLoadFailed"); });
   if (selected === "agents") loadAgents().catch(() => { adminStatus.textContent = t("agentsLoadFailed"); });
-  if (selected === "audit") loadAuditEvents().catch(() => { adminStatus.textContent = t("auditLoadFailed"); });
+  if (selected === "audit") loadAuditEvents();
 }
 
 adminTabs.addEventListener("click", (event) => {
@@ -3583,6 +3500,12 @@ async function copyMergedInventory() {
 }
 
 serviceInboxButton.addEventListener("click", async () => {
+  const fullExport = can("discovery.export", { legacy: true });
+  document.querySelector("#service-inbox-full-export").hidden = !fullExport;
+  document.querySelector("#service-inbox-review-export").hidden = fullExport;
+  const exportHint = document.querySelector("#service-inbox-export-hint");
+  exportHint.dataset.i18n = fullExport ? "serviceInboxExportHint" : "serviceInboxReviewHint";
+  exportHint.textContent = t(exportHint.dataset.i18n);
   proposalFilter = "pending";
   proposalSearch = "";
   proposalSearchElement.value = "";
@@ -3636,19 +3559,21 @@ async function loadPersonalPreferences() {
     settingsUserElement.textContent = account.displayName || account.username;
     profileAvatar.textContent = (account.displayName || account.username).trim().slice(0, 1).toUpperCase();
     settingsDisplayName.textContent = account.displayName || account.username;
-    settingsAccountName.textContent = `@${account.username}`;
+    settingsAccountName.textContent = account.authMethod === "oidc" ? t("oidcManagedAccount") : `@${account.username}`;
+    settingsChangePassword.hidden = account.authMethod === "oidc";
     settingsAvatar.textContent = (account.displayName || account.username).trim().slice(0, 1).toUpperCase();
     settingsRole.textContent = account.role;
-    const isAdmin = account.role === "admin";
-    appCapabilities.administration = isAdmin;
-    settingsUserManagement.hidden = !isAdmin;
-    settingsAudit.hidden = !isAdmin;
-    adminTabs.querySelectorAll('[data-admin-tab="users"], [data-admin-tab="agents"], [data-admin-tab="audit"]').forEach((button) => { button.hidden = !isAdmin; });
-    if (appCapabilities.inventory && account.role !== "admin") appCapabilities.inventory = false;
-    serviceInboxButton.hidden = !(isAdmin && appCapabilities.inventory);
-    if (isAdmin) selectAdminTab("users");
-    adminNavLink.hidden = !isAdmin;
-    if (isAdmin && appCapabilities.inventory) loadDiscoveryProposalCount().catch(() => {});
+    const tabPermissions = { users: "admin.manage", agents: "agents.view", audit: "audit.read" };
+    appCapabilities.administration = Object.values(tabPermissions).some((permission) => can(permission));
+    settingsUserManagement.hidden = !can("admin.manage");
+    settingsAudit.hidden = !can("audit.read");
+    document.querySelector(".agent-enrollment-form").hidden = !can("agents.manage");
+    adminTabs.querySelectorAll("[data-admin-tab]").forEach((button) => { button.hidden = !can(tabPermissions[button.dataset.adminTab]); });
+    const discoveryAllowed = can("discovery.review") && appCapabilities.inventory;
+    serviceInboxButton.hidden = !discoveryAllowed;
+    if (appCapabilities.administration) selectAdminTab("users");
+    adminNavLink.hidden = !appCapabilities.administration;
+    if (discoveryAllowed) loadDiscoveryProposalCount().catch(() => {});
     syncSettingsControls();
   } catch { /* Scope remains usable if preferences are temporarily unavailable. */ }
 }
@@ -3665,7 +3590,8 @@ async function loadUsers() {
     const name = document.createElement("strong");
     const meta = document.createElement("small");
     name.textContent = user.displayName || user.username;
-    meta.textContent = `@${user.username} · ${user.role} · ${user.active ? t("active") : t("inactive")}`;
+    const identityLabel = user.authMethod === "oidc" ? t("oidcManagedAccount") : `@${user.username}`;
+    meta.textContent = `${identityLabel} · ${user.role} · ${user.active ? t("active") : t("inactive")}`;
     copy.append(name, meta);
     row.append(copy);
     if (user.username !== account.username) {
@@ -3833,7 +3759,7 @@ function openAgentDetails(agent) {
 }
 
 async function loadAgents() {
-  if (account?.role !== "admin") return;
+  if (!can("agents.view")) return;
   const response = await fetch("/api/admin/agents", { cache: "no-store" });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const { agents } = await response.json();
@@ -3867,7 +3793,7 @@ async function loadAgents() {
     details.textContent = t("viewAgentDetails");
     details.addEventListener("click", () => openAgentDetails(agent));
     actions.append(details);
-    if (agent.active) {
+    if (can("agents.manage") && agent.active) {
       const rotate = document.createElement("button");
       rotate.type = "button";
       rotate.textContent = agent.rotationRequestedAt ? t("rotationPending") : t("rotateCredential");
@@ -3899,7 +3825,7 @@ async function loadAgents() {
         finally { revoke.disabled = false; }
       });
       actions.append(rotate, revoke);
-    } else {
+    } else if (can("agents.manage")) {
       const remove = document.createElement("button");
       remove.type = "button";
       remove.textContent = t("deleteAgent");
@@ -3986,37 +3912,81 @@ agentSecretCopy.addEventListener("click", async () => {
   } catch { adminStatus.textContent = t("clipboardUnavailable"); }
 });
 
-async function loadAuditEvents() {
-  if (account?.role !== "admin") return;
-  const response = await fetch("/api/admin/audit?limit=40", { cache: "no-store" });
-  if (!response.ok) return;
-  const events = (await response.json()).events || [];
-  settingsAuditEvents.replaceChildren(...events.map((event) => {
-    const row = document.createElement("div");
+function auditEventContext(event) {
+  const actor = event.displayName || event.actor || t("auditSystemActor");
+  if (auditView === "signins") return [actor, event.remoteAddress].filter(Boolean).join(" · ");
+  const targetValue = event.targetType === "user"
+    ? event.detail?.username || (["user.initial_admin_created", "user.password_changed", "auth.login", "auth.login_failed", "auth.logout"].includes(event.action) ? event.actor : event.targetId)
+    : event.targetId;
+  const targetKey = {
+    user: "auditTargetUser", channel: "auditTargetChannel", connection: "auditTargetConnection",
+    session: "auditTargetSession", maintenance: "auditTargetMaintenance", "discovery-proposal": "auditTargetDiscoveryProposal",
+    agent: "auditTargetAgent"
+  }[event.targetType] || "auditTargetScope";
+  return t("auditActorAndTarget", { actor, target: t(targetKey, { value: targetValue || event.targetType || "Scope" }) });
+}
+
+function renderAuditEvents() {
+  const message = {
+    loading: "auditEventsLoading", error: "auditLoadFailed", empty: "auditEventsEmpty"
+  }[auditState];
+  if (message) {
+    settingsAuditEvents.textContent = t(message);
+    return;
+  }
+  const format = new Intl.DateTimeFormat(locale === "de" ? "de-DE" : "en-US", {
+    dateStyle: "short", timeStyle: "medium"
+  });
+  settingsAuditEvents.replaceChildren(...auditEvents.map((event) => {
+    const row = document.createElement("article");
     row.className = "settings-user-row";
     const copy = document.createElement("span");
     const action = document.createElement("strong");
     action.textContent = t(auditActionTranslationKeys[event.action] || "auditActionUnknown", { action: event.action });
-    const detail = document.createElement("small");
-    const targetValue = event.targetType === "user"
-      ? event.detail?.username || (["user.initial_admin_created", "user.password_changed", "auth.login", "auth.login_failed", "auth.logout"].includes(event.action) ? event.actor : event.targetId)
-      : event.targetId;
-    const targetKey = {
-      user: "auditTargetUser", channel: "auditTargetChannel", connection: "auditTargetConnection",
-      session: "auditTargetSession", maintenance: "auditTargetMaintenance", "discovery-proposal": "auditTargetDiscoveryProposal",
-      agent: "auditTargetAgent"
-    }[event.targetType] || "auditTargetScope";
-    detail.textContent = t("auditActorAndTarget", {
-      actor: event.actor || t("auditSystemActor"),
-      target: t(targetKey, { value: targetValue || event.targetType || "Scope" })
-    });
-    copy.append(action, detail);
-    const time = document.createElement("small");
-    time.textContent = new Date(event.occurredAt).toLocaleString(locale);
+    const details = document.createElement("small");
+    details.textContent = auditEventContext(event);
+    const time = document.createElement("time");
+    time.dateTime = event.occurredAt;
+    time.textContent = format.format(new Date(event.occurredAt));
+    copy.append(action, details);
     row.append(copy, time);
     return row;
   }));
 }
+
+async function loadAuditEvents() {
+  if (!can("audit.read")) return;
+  const request = ++auditRequest;
+  auditState = "loading";
+  renderAuditEvents();
+  try {
+    const query = new URLSearchParams({ view: auditView, limit: "50" });
+    if (auditView === "signins") query.set("filter", auditSigninFilter.value);
+    const response = await fetch(`/api/admin/audit?${query}`, { cache: "no-store" });
+    if (!response.ok) throw new Error();
+    const { events } = await response.json();
+    if (request !== auditRequest) return;
+    auditEvents = events;
+    auditState = events.length ? "ready" : "empty";
+  } catch {
+    if (request !== auditRequest) return;
+    auditEvents = [];
+    auditState = "error";
+  }
+  renderAuditEvents();
+}
+
+auditScope.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-audit-view]");
+  if (!button || button.dataset.auditView === auditView) return;
+  auditView = button.dataset.auditView;
+  auditScope.querySelectorAll("button").forEach((item) => {
+    item.setAttribute("aria-pressed", String(item.dataset.auditView === auditView));
+  });
+  auditSigninFilterLabel.hidden = auditView !== "signins";
+  loadAuditEvents();
+});
+auditSigninFilter.addEventListener("change", loadAuditEvents);
 
 function closeProfileMenu() {
   profileMenu.hidden = true;
@@ -4029,12 +3999,16 @@ settingsButton.addEventListener("click", (event) => {
   profileMenu.hidden = !opening;
   settingsButton.setAttribute("aria-expanded", String(opening));
 });
+const mfaSettings = bindMfaSettings(t, settingsDialog);
+const sessionSettings = bindSessionSettings(t, settingsDialog);
 profileSettingsButton.addEventListener("click", () => {
   closeProfileMenu();
   clearResetConfirmations([settingsResetLayouts, settingsResetFavorites]);
   syncSettingsControls();
   settingsStatus.textContent = "";
   settingsDialog.showModal();
+  mfaSettings.load(account);
+  sessionSettings.load(account ?? false);
 });
 document.addEventListener("click", (event) => {
   if (!event.target.closest("#profile-control")) closeProfileMenu();
@@ -4043,7 +4017,7 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !profileMenu.hidden) closeProfileMenu();
 });
 settingsDialog.addEventListener("click", (event) => {
-  if (event.target === settingsDialog) settingsDialog.close();
+  if (event.target === settingsDialog && !mfaSettings.busy) settingsDialog.close();
 });
 settingsDialog.addEventListener("close", () => {
   clearResetConfirmations([settingsResetLayouts, settingsResetFavorites]);
@@ -4052,6 +4026,7 @@ settingsTheme.addEventListener("change", () => setTheme(settingsTheme.value, tru
 settingsLanguage.addEventListener("change", () => {
   setLanguage(settingsLanguage.value, true);
   syncSettingsControls();
+  sessionSettings.render();
 });
 settingsDensity.addEventListener("change", () => setDensity(settingsDensity.value, true));
 settingsSidebar.addEventListener("change", () => setSidebar(settingsSidebar.value, true));
@@ -4133,6 +4108,8 @@ async function loadMeta() {
       serverGroupLabelElement.textContent = menuPresentation.server?.navigationLabel || t("groups");
       renderServerNavigation();
       logoutButton.hidden = !meta.authenticationRequired;
+      scopeAuthenticationRequired = meta.authenticationRequired === true;
+      guestLayoutAvailable = meta.guestLayoutAvailable === true;
       appCapabilities = { ...appCapabilities, ...meta.capabilities };
       dashboardNavLink.hidden = !appCapabilities.services;
       serversNavLink.hidden = !appCapabilities.servers;

@@ -1,8 +1,10 @@
 import { readFile, stat } from "node:fs/promises";
+import { validateAccessPolicy } from "./access-policy.mjs";
 import { validateCertificates } from "./certificates.mjs";
 import { parseConfigText, validateConfig } from "./config.mjs";
 import { validateDnsChecks } from "./dns-checks.mjs";
 import { validateDiscoveryConfig } from "./discovery-config.mjs";
+import { projectGuestServices, validateGuestServiceSetting, validateGuestSettings } from "./guest-services.mjs";
 import { validateNotificationConfig } from "./notifications-config.mjs";
 import { validateServersConfig } from "./servers-config.mjs";
 
@@ -10,7 +12,7 @@ const isNonEmptyString = (value) => typeof value === "string" && value.trim().le
 const serviceGroups = (inventory) => inventory.menu.services?.groups ?? [];
 const serverGroups = (inventory) => inventory.menu.server?.groups ?? [];
 const serviceDefaultKeys = [
-  "type", "description", "icon", "tags", "favorite", "scope", "depends-on", "certificates", "dns", "health", "agent"
+  "type", "description", "icon", "tags", "favorite", "scope", "depends-on", "certificates", "dns", "health", "agent", "guest"
 ];
 const serverDefaultKeys = [
   "description", "tags", "favorite", "scope", "enabled", "monitoring", "remote", "certificates", "dns", "agent"
@@ -93,11 +95,15 @@ function serviceEntries(inventory) {
   return serviceGroups(inventory).flatMap((group, groupIndex) =>
     group.categories.flatMap((category, panelIndex) =>
       category.services.map((service, itemIndex) => ({
-        group, groupIndex, panelIndex, itemIndex,
+        group, groupIndex, panelIndex, itemIndex, categoryId: categoryIdentifier(category, panelIndex),
         service: effectiveTarget(section, group, category, service)
       }))
     )
   );
+}
+
+export function createGuestServices(inventory) {
+  return projectGuestServices(inventory, serviceEntries(inventory));
 }
 
 function serverEntries(inventory) {
@@ -150,7 +156,11 @@ export function toServicesConfig(inventory) {
         name: category.name,
         collapsed: category.collapsed,
         layout: { width: category.layout?.width ?? "full" },
-        items: category.services.map((service) => effectiveTarget(inventory.menu.services, group, category, service))
+        items: category.services.map((service) => {
+          const item = effectiveTarget(inventory.menu.services, group, category, service);
+          delete item.guest;
+          return item;
+        })
       }))
     }))
   };
@@ -318,7 +328,9 @@ export function validateInventoryConfig(inventory) {
   if (inventory.environments !== undefined) {
     throw new Error("environments wurde durch menu.services.groups und menu.server.groups ersetzt.");
   }
-  assertKnownKeys(inventory, ["version", "title", "subtitle", "authenticate", "discovery", "menu"], "inventory");
+  assertKnownKeys(inventory, ["version", "title", "subtitle", "authenticate", "authorization", "guest", "discovery", "menu"], "inventory");
+  validateAccessPolicy(inventory.authorization, inventory.authenticate);
+  validateGuestSettings(inventory.guest, inventory.authenticate);
   validateDiscoveryConfig(inventory.discovery);
 
   const validateGroup = (group, index, menuName) => {
@@ -340,6 +352,7 @@ export function validateInventoryConfig(inventory) {
     if (defaults === undefined) return;
     if (!isPlainObject(defaults)) throw new Error(`${path} muss ein Objekt sein.`);
     assertKnownKeys(defaults, allowed, path);
+    validateGuestServiceSetting(defaults.guest, `${path}.guest`);
     if (defaults.tags !== undefined && (!Array.isArray(defaults.tags) || defaults.tags.some((tag) => !isNonEmptyString(tag)))) {
       throw new Error(`${path}.tags muss eine Liste nicht-leerer Texte sein.`);
     }
@@ -399,6 +412,8 @@ export function validateInventoryConfig(inventory) {
       categoryIds.add(categoryId);
       if (category.collapsed !== undefined && typeof category.collapsed !== "boolean") throw new Error(`${categoryPath}.collapsed muss true oder false sein.`);
       if (!Array.isArray(category.services)) throw new Error(`${categoryPath}.services muss eine Liste sein.`);
+      category.services.forEach((service, itemIndex) =>
+        validateGuestServiceSetting(service?.guest, `${categoryPath}.services[${itemIndex}].guest`));
       if (category.servers !== undefined) throw new Error(`${categoryPath}.servers gehört unter menu.server.`);
     });
   });

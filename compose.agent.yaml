@@ -1,6 +1,6 @@
 services:
   scope-agent:
-    image: ${SCOPE_AGENT_IMAGE:-ghcr.io/vt-global-de/scope-agent:1.2.1}
+    image: ${SCOPE_AGENT_IMAGE:-ghcr.io/vt-global-de/scope-agent:1.3.0}
     container_name: scope-agent
     restart: unless-stopped
     environment:

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Release 1.2.1" src="https://img.shields.io/badge/release-1.2.1-40c4cf?style=flat-square">
+  <img alt="Release 1.3.0" src="https://img.shields.io/badge/release-1.3.0-40c4cf?style=flat-square">
   <img alt="AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-7658b5?style=flat-square">
   <img alt="YAML inventory" src="https://img.shields.io/badge/inventory-YAML-cb8f2e?style=flat-square">
   <img alt="Docker amd64 and arm64" src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ed?style=flat-square">
@@ -93,7 +93,7 @@ docker compose ps
 docker compose logs -f scope
 ```
 
-The example stack uses the immutable `ghcr.io/vt-global-de/scope:1.2.1` image. Build the image locally only when developing Scope itself:
+The example stack uses the immutable `ghcr.io/vt-global-de/scope:1.3.0` image. Build the image locally only when developing Scope itself:
 
 ```sh
 docker build -t scope:local .
@@ -184,7 +184,7 @@ flowchart TB
       direction LR
       v10["1.0<br/>Foundation<br/>SHIPPED"] --> v11["1.1<br/>Discovery<br/>SHIPPED"]
       v11 --> v111["1.1.1<br/>Stability<br/>SHIPPED"] --> v12["1.2<br/>Secure reach<br/>SHIPPED"]
-      v12 --> v13["1.3<br/>Identity & access<br/>PLANNED"] --> v14["1.4<br/>Alerting & operations<br/>PLANNED"]
+      v12 --> v13["1.3.0<br/>Identity & access<br/>SHIPPED"] --> v14["1.4<br/>Alerting & operations<br/>PLANNED"]
     end
     subgraph v2[Scope 2.x · Understand and respond]
       direction LR
@@ -197,7 +197,8 @@ flowchart TB
     classDef next fill:#10343a,stroke:#40c4cf,color:#e7eff1,stroke-width:2px;
     classDef planned fill:#25222f,stroke:#7658b5,color:#e7eff1;
     class v10,v11,v111 shipped;
-    class v12,v13,v14,v20,v21,v22,v23 planned;
+    class v12,v13 shipped;
+    class v14,v20,v21,v22,v23 planned;
 ```
 
 | Release | Direction | Selected outcomes |
@@ -206,7 +207,7 @@ flowchart TB
 | **1.1 · Shipped** | Discovery | Provider-neutral discovery, a config-driven Service Inbox and guided connection troubleshooting. |
 | **1.1.1 · Shipped** | Stability and efficiency | Responsive smartphone/tablet operation, informative Discord pushes, shared DNS caching, coalesced probes and demand-driven refreshes. |
 | **1.2 · Shipped** | Secure reach | Optional outbound-only Scope Agent, multi-zone checks and least-privilege enrollment while agentless operation remains fully supported. |
-| **1.3 · Planned** | Identity and access | OIDC, LDAP, local MFA, granular permissions, session controls and external group mapping. |
+| **1.3.0 · Shipped** | Identity and access | OIDC, local MFA, granular operator permissions, session controls and external group mapping. |
 | **1.4 · Planned** | Alerting and operations | Alert routing, webhooks, cooldowns, escalation, digests, Grafana assets and operational diagnostics. |
 | **2.0 · Direction** | Infrastructure intelligence | Typed topology, explainable incident correlation, blast radius, symptom suppression, runbooks and evidence-backed troubleshooting paths. |
 | **2.1 · Direction** | Guided response | Incident ownership, versionable runbooks, structured diagnostics, context links and resolution history. |
