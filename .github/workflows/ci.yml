@@ -93,24 +93,31 @@ jobs:
           started_at="$(docker inspect --format '{{.State.StartedAt}}' "$APP_CONTAINER")"
           blocked=false
           for attempt in $(seq 1 30); do
-            if docker exec "$APP_CONTAINER" node -e 'fetch("http://127.0.0.1:3000/readyz").then(async r => { if (r.status !== 503 || !(await r.json()).error?.startsWith("Scope konnte nicht vorbereitet werden:")) process.exitCode = 1; }).catch(() => { process.exitCode = 1; })'; then
+            # Match the readiness contract, not the intentionally generic error text.
+            if docker exec "$APP_CONTAINER" node -e 'fetch("http://127.0.0.1:3000/readyz", { signal: AbortSignal.timeout(2000) }).then(r => { if (r.status !== 503) process.exitCode = 1; }).catch(() => { process.exitCode = 1; })'; then
               blocked=true
               break
             fi
             sleep 1
           done
-          test "$blocked" = true
+          if [[ "$blocked" != true ]]; then
+            echo "Scope never reported HTTP 503 before PostgreSQL started." >&2
+            exit 1
+          fi
           docker start "$POSTGRES_CONTAINER"
 
           ready=false
           for attempt in $(seq 1 60); do
-            if docker exec "$APP_CONTAINER" wget -q -O /dev/null http://127.0.0.1:3000/readyz; then
+            if docker exec "$APP_CONTAINER" node -e 'fetch("http://127.0.0.1:3000/readyz", { signal: AbortSignal.timeout(2000) }).then(async r => { if (r.status !== 200 || (await r.json()).database !== "connected") process.exitCode = 1; }).catch(() => { process.exitCode = 1; })'; then
               ready=true
               break
             fi
             sleep 1
           done
-          test "$ready" = true
+          if [[ "$ready" != true ]]; then
+            echo "Scope did not become ready with PostgreSQL connected." >&2
+            exit 1
+          fi
           test "$(docker inspect --format '{{.State.StartedAt}}' "$APP_CONTAINER")" = "$started_at"
 
       - name: Enroll and connect Scope Agent
